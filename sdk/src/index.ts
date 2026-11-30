@@ -55,6 +55,10 @@ export type { TaxDeductionPolicy, TaxReceipt } from './donorTransparency';
 export type { ProofOfImpact, TrustedVerifier, ProofVerificationResult, TransparencyEntry } from './donorTransparency';
 export { VALID_TRANSACTION_TYPES } from './donorTransparency';
 export { FundExpiryNotificationsClient } from './fundExpiryNotifications';
+export type {
+  FundExpiryNotificationIdSource,
+  RegisterFundExpiryNotificationResult,
+} from './fundExpiryNotifications';
 export { DuplicatePreventionClient } from './duplicatePrevention';
 
 // Export Merchant Network SDK
