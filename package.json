@@ -7,6 +7,8 @@
   "scripts": {
     "build": "tsc",
     "dev": "tsc --watch",
+    "typecheck:examples": "tsc --noEmit -p tsconfig.examples.json",
+    "typecheck:examples:negative": "tsc --noEmit -p tsconfig.examples.invalid.json",
     "test": "jest",
     "test:sdk": "jest --selectProjects sdk",
     "test:ui": "jest --selectProjects ui",
@@ -52,5 +54,24 @@
   "files": [
     "dist/**/*",
     "README.md"
+  ],
+  "jest": {
+    "preset": "ts-jest",
+    "testEnvironment": "node",
+    "roots": [
+      "<rootDir>/sdk/src"
+    ],
+    "testMatch": [
+      "**/*.test.ts"
+    ],
+    "transform": {
+      "^.+\\\\.tsx?$": [
+        "ts-jest",
+        {
+          "tsconfig": "tsconfig.test.json"
+        }
+      ]
+    }
+  }
   ]
 }
