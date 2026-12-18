@@ -228,6 +228,10 @@ impl AntiFraud {
         crate::rbac::require_any_role(&env, &monitor, crate::rbac::ROLE_MERCHANT | crate::rbac::ROLE_NGO | crate::rbac::ROLE_ADMIN);
         let mut risk_factors = Vec::new(&env);
         let mut risk_score = 0u32;
+
+        // Record transaction history used by velocity/anomaly checks.
+        // This wires the fraud heuristics to real monitor_transaction submissions.
+        Self::record_transaction_history(&env, &beneficiary_id, timestamp, amount);
         
         // Velocity check - too many transactions in short time
         if Self::is_velocity_breach(&env, &beneficiary_id, timestamp) {
@@ -286,63 +290,124 @@ impl AntiFraud {
         (true, risk_factors)
     }
 
-    /// Check for velocity breaches (bounded scan for performance)
-    fn is_velocity_breach(env: &Env, beneficiary_id: &String, timestamp: u64) -> bool {
-        // Check if more than 10 transactions in last hour
-        let transactions_key = Symbol::new(env, "transaction_history");
-        let transactions: Map<String, (u64, U256)> = env.storage().instance()
-            .get(&transactions_key)
+    /// Persist per-beneficiary transaction history for fraud heuristics.
+    /// History is bounded to MAX_VELOCITY_SCAN most recent entries per beneficiary.
+    fn record_transaction_history(env: &Env, beneficiary_id: &String, timestamp: u64, amount: U256) {
+        let key = Symbol::new(env, "tx_history_by_beneficiary");
+        let mut by_beneficiary: Map<String, Vec<(u64, U256)>> = env
+            .storage()
+            .instance()
+            .get(&key)
             .unwrap_or(Map::new(env));
-        
-        let mut recent_count = 0;
+
+        let mut history = by_beneficiary
+            .get(beneficiary_id.clone())
+            .unwrap_or(Vec::new(env));
+        history.push_back((timestamp, amount));
+
+        // Keep only the most recent bounded window.
+        let len = history.len();
+        let mut bounded: Vec<(u64, U256)> = Vec::new(env);
+        let start = if len > MAX_VELOCITY_SCAN { len - MAX_VELOCITY_SCAN } else { 0 };
+        let mut i = start;
+        while i < len {
+            if let Some(item) = history.get(i) {
+                bounded.push_back(item);
+            }
+            i += 1;
+        }
+
+        by_beneficiary.set(beneficiary_id.clone(), bounded);
+        env.storage().instance().set(&key, &by_beneficiary);
+    }
+
+    /// Check for velocity breaches (bounded scan for performance).
+    ///
+    /// Scope: per-beneficiary transaction history (`tx_history_by_beneficiary`),
+    /// recorded by `monitor_transaction`. This avoids cross-beneficiary noise and
+    /// makes the signal relevant to the entity being evaluated.
+    fn is_velocity_breach(env: &Env, beneficiary_id: &String, timestamp: u64) -> bool {
+        // Check if more than 10 transactions in last hour for this beneficiary.
+        let key = Symbol::new(env, "tx_history_by_beneficiary");
+        let by_beneficiary: Map<String, Vec<(u64, U256)>> = env
+            .storage()
+            .instance()
+            .get(&key)
+            .unwrap_or(Map::new(env));
+        let history: Vec<(u64, U256)> = by_beneficiary.get(beneficiary_id.clone()).unwrap_or(Vec::new(env));
+
+        let mut recent_count = 0u32;
         let mut scanned = 0u32;
-        
-        for (_, (tx_timestamp, _)) in transactions.iter() {
+        let len = history.len();
+        let mut i = 0u32;
+        while i < len {
             if scanned >= MAX_VELOCITY_SCAN {
                 break; // Bound the scan for performance
             }
             scanned += 1;
-            
-            if timestamp - tx_timestamp < 3600 && tx_timestamp <= timestamp {
-                recent_count += 1;
-                if recent_count > 10 {
-                    return true; // Early exit when threshold exceeded
+            if let Some((tx_timestamp, _)) = history.get(i) {
+                if tx_timestamp <= timestamp && timestamp - tx_timestamp < 3600 {
+                    recent_count += 1;
+                    if recent_count > 10 {
+                        return true; // Early exit when threshold exceeded
+                    }
                 }
             }
+            i += 1;
         }
-        
+
         recent_count > 10
     }
 
-    /// Check for amount anomalies (bounded scan for performance)
+    /// Check for amount anomalies (bounded scan for performance).
+    ///
+    /// Scope: per-beneficiary transaction history (`tx_history_by_beneficiary`).
+    /// This compares a transaction against the beneficiary's own recent average,
+    /// not a global platform average.
+    ///
+    /// Limitations:
+    /// - Heuristic only (fixed 3x / 0.1x thresholds), not adaptive statistics.
+    /// - Requires prior beneficiary history; first transactions are not flagged.
+    /// - Uses bounded recent history and integer arithmetic; extreme outliers or
+    ///   very small averages can still produce noisy results.
+    /// - Does not normalize by token, category, or purchasing power.
     fn is_amount_anomaly(env: &Env, beneficiary_id: &String, amount: U256) -> bool {
-        // Check if amount is significantly different from average
-        let transactions_key = Symbol::new(env, "transaction_history");
-        let transactions: Map<String, (u64, U256)> = env.storage().instance()
-            .get(&transactions_key)
+        // Check if amount is significantly different from this beneficiary's average.
+        let key = Symbol::new(env, "tx_history_by_beneficiary");
+        let by_beneficiary: Map<String, Vec<(u64, U256)>> = env
+            .storage()
+            .instance()
+            .get(&key)
             .unwrap_or(Map::new(env));
-        
+        let history: Vec<(u64, U256)> = by_beneficiary.get(beneficiary_id.clone()).unwrap_or(Vec::new(env));
+
         let mut total_amount = U256::from_u64(0);
         let mut count = 0u32;
         let mut scanned = 0u32;
-        
-        for (_, (_, tx_amount)) in transactions.iter() {
+        let len = history.len();
+        let mut i = 0u32;
+        while i < len {
             if scanned >= MAX_AMOUNT_SCAN {
                 break; // Bound the scan for performance
             }
             scanned += 1;
-            
-            total_amount += tx_amount;
-            count += 1;
+            if let Some((_, tx_amount)) = history.get(i) {
+                total_amount += tx_amount;
+                count += 1;
+            }
+            i += 1;
         }
-        
+
         if count == 0 {
             return false;
         }
-        
+
         let average = total_amount / U256::from_u64(count as u64);
-        
-        // Flag if amount is more than 3x average or less than 1/10 of average
+        if average == U256::from_u64(0) {
+            return false;
+        }
+
+        // Flag if amount is more than 3x average or less than 1/10 of average.
         amount > average * 3 || amount < average / 10
     }
 

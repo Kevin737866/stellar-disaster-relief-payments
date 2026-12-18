@@ -74,6 +74,18 @@ impl CashTransfer {
         crate::rbac::get_roles(&env, &address)
     }
 
+    /// Validate token identifier used by conditional transfers.
+    ///
+    /// Policy: token identifiers are accepted as contract-provided strings but must be
+    /// non-empty and bounded in length to avoid malformed/abusive values. Deployments
+    /// that require a strict allowlist should enforce it at the integration layer or
+    /// extend this check with governance-managed supported token IDs.
+    fn validate_token(token: &String) {
+        if token.len() == 0 || token.len() > 64 {
+            panic!("Invalid token identifier");
+        }
+    }
+
 /// Create a conditional cash transfer
     pub fn create_transfer(
         env: Env,
@@ -89,6 +101,7 @@ impl CashTransfer {
         creator.require_auth();
         crate::rbac::require_any_role(&env, &creator, crate::rbac::ROLE_NGO | crate::rbac::ROLE_ADMIN);
         crate::rbac::require_any_role(&env, &creator, crate::rbac::ROLE_NGO | crate::rbac::ROLE_ADMIN);
+        Self::validate_token(&token);
         
         // Check for duplicate transfer
         let transfers_key = Symbol::new(&env, "transfers");
@@ -196,22 +209,27 @@ impl CashTransfer {
             transfer.spent_amount += amount;
             transfer.remaining_amount -= amount;
             
-            // Update spending rule usage (bounded iteration)
+            // Update spending rule usage (bounded iteration).
+            // Usage tracking semantics:
+            // - category_limit: consumptive quota, so current_usage is incremented on approved spend.
+            // - merchant_whitelist/time_window/location_based: constraint rules (no consumptive usage),
+            //   so current_usage is intentionally left unchanged.
+            let mut updated_rules: Vec<SpendingRule> = Vec::new(&env);
             let mut rules_checked = 0u32;
             for mut rule in transfer.spending_rules.iter() {
-                if rules_checked >= MAX_SPENDING_RULES_CHECK {
-                    break; // Bound the iteration for performance
-                }
-                rules_checked += 1;
-                
-                if rule.rule_type == "category_limit" {
-                    if let Some(rule_category) = rule.parameters.get(&String::from_str(&env, "category")) {
-                        if rule_category == &category {
-                            rule.current_usage += amount;
+                if rules_checked < MAX_SPENDING_RULES_CHECK {
+                    rules_checked += 1;
+                    if rule.rule_type == "category_limit" {
+                        if let Some(rule_category) = rule.parameters.get(&String::from_str(&env, "category")) {
+                            if rule_category == &category {
+                                rule.current_usage += amount;
+                            }
                         }
                     }
                 }
+                updated_rules.push_back(rule);
             }
+            transfer.spending_rules = updated_rules;
             
             transfers.set(transfer_id.clone(), transfer);
             env.storage().instance().set(&transfers_key, &transfers);
