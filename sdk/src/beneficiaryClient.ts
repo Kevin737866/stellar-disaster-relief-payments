@@ -75,6 +75,9 @@ export class BeneficiaryClient {
     verificationFactors: VerificationFactor[]
   ): Promise<string> {
     validateAddress(walletAddress, 'walletAddress');
+    if (!Number.isInteger(familySize) || familySize < 0 || familySize > 0xffffffff) {
+      throw new ValidationError('familySize must be a u32 integer (0 to 4294967295)', 'familySize');
+    }
     const registrarKeypair = Keypair.fromSecret(registrarKey);
     const registrarAccount = await withRetry<any>(() => this.server.getAccount(registrarKeypair.publicKey()));
 
@@ -92,7 +95,7 @@ export class BeneficiaryClient {
             nativeToScVal(disasterId),
             nativeToScVal(location),
             new Address(walletAddress).toScVal(),
-            nativeToScVal(familySize),
+            nativeToScVal(familySize, { type: 'u32' }),
             nativeToScVal(specialNeeds),
             nativeToScVal(verificationFactors)
           ]

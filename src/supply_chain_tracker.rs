@@ -391,10 +391,15 @@ impl SupplyChainTracker {
 
     /// Report a shipment as lost.
     ///
-    /// Any authenticated address may report a loss (the reporter signs).
+    /// Authorized reporters only:
+    /// - shipment creator
+    /// - assigned transporter
+    /// - an address with ROLE_ADMIN or ROLE_NGO
+    ///
+    /// Unknown and terminal shipments are rejected. Unauthorized attempts leave
+    /// shipment state and checkpoint history unchanged.
     pub fn report_lost(env: Env, reporter: Address, shipment_id: String, reason: String) {
         reporter.require_auth();
-        crate::rbac::require_any_role(&env, &reporter, crate::rbac::ROLE_NGO | crate::rbac::ROLE_TRANSPORTER | crate::rbac::ROLE_RECIPIENT);
 
         let shipments_key = Symbol::new(&env, "shipments");
         let mut shipments: Map<String, SupplyShipment> = env
@@ -403,23 +408,46 @@ impl SupplyChainTracker {
             .get(&shipments_key)
             .unwrap_or(Map::new(&env));
 
-        if let Some(mut shipment) = shipments.get(shipment_id.clone()) {
-            shipment.current_status = String::from_str(&env, "lost");
-            let loss_checkpoint = Checkpoint {
-                id: format!("loss_{}", shipment_id),
-                location: shipment.destination.clone(),
-                timestamp: env.ledger().timestamp(),
-                verified_by: reporter,
-                quantity_verified: U256::from_u64(0),
-                condition: String::from_str(&env, "lost"),
-                photos: Vec::new(&env),
-                notes: reason,
-                temperature: None,
-            };
-            shipment.checkpoints.push_back(loss_checkpoint);
-            shipments.set(shipment_id, shipment);
-            env.storage().instance().set(&shipments_key, &shipments);
+        let mut shipment = match shipments.get(shipment_id.clone()) {
+            Some(s) => s,
+            None => panic!("Shipment not found"),
+        };
+
+        if shipment.current_status == String::from_str(&env, "delivered")
+            || shipment.current_status == String::from_str(&env, "lost")
+        {
+            panic!("Shipment is already in a terminal state");
         }
+
+        let is_creator = shipment.creator == reporter;
+        let is_assigned_transporter = match &shipment.assigned_transporter {
+            Some(t) => t == &reporter,
+            None => false,
+        };
+        let has_authorized_role = crate::rbac::has_any_role(
+            &env,
+            &reporter,
+            crate::rbac::ROLE_ADMIN | crate::rbac::ROLE_NGO,
+        );
+        if !(is_creator || is_assigned_transporter || has_authorized_role) {
+            panic!("Unauthorized: caller is not authorized to report this shipment as lost");
+        }
+
+        shipment.current_status = String::from_str(&env, "lost");
+        let loss_checkpoint = Checkpoint {
+            id: String::from_str(&env, "loss_report"),
+            location: shipment.destination.clone(),
+            timestamp: env.ledger().timestamp(),
+            verified_by: reporter,
+            quantity_verified: U256::from_u64(0),
+            condition: String::from_str(&env, "lost"),
+            photos: Vec::new(&env),
+            notes: reason,
+            temperature: None,
+        };
+        shipment.checkpoints.push_back(loss_checkpoint);
+        shipments.set(shipment_id, shipment);
+        env.storage().instance().set(&shipments_key, &shipments);
     }
 
     // ── Read-only helpers ────────────────────────────────────────────────────
