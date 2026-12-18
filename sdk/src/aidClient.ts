@@ -46,6 +46,19 @@ export class AidClient {
   }
 
   /**
+   * Base fee (stroops) used for transactions. Configurable via `config.baseFee`
+   * to handle congestion; defaults to '100'.
+   */
+  private getBaseFee(): string {
+    const fee = (this.config as any).baseFee;
+    if (fee === undefined || fee === null || fee === '') return '100';
+    if (typeof fee !== 'string' || !/^\d+$/.test(fee) || Number(fee) <= 0) {
+      throw new Error('Invalid baseFee: expected a positive integer string in stroops');
+    }
+    return fee;
+  }
+
+  /**
    * Deploy emergency fund for disaster response
    */
   async deployEmergencyFund(
@@ -65,7 +78,7 @@ export class AidClient {
     const adminAccount = await withRetry<any>(() => this.server.getAccount(adminKeypair.publicKey()));
 
     const tx = new TransactionBuilder(adminAccount, {
-      fee: '100',
+      fee: this.getBaseFee(),
       networkPassphrase: this.getNetworkPassphrase(),
     })
       .addOperation(
@@ -116,7 +129,7 @@ export class AidClient {
     const requesterAccount = await withRetry<any>(() => this.server.getAccount(requesterKeypair.publicKey()));
 
     const tx = new TransactionBuilder(requesterAccount, {
-      fee: '100',
+      fee: this.getBaseFee(),
       networkPassphrase: this.getNetworkPassphrase(),
     })
       .addOperation(
@@ -185,7 +198,7 @@ export class AidClient {
     );
 
     const tx = new TransactionBuilder(requesterAccount, {
-      fee: '100',
+      fee: this.getBaseFee(),
       networkPassphrase: this.getNetworkPassphrase(),
     })
       .addOperation(
@@ -330,7 +343,7 @@ export class AidClient {
     const adminAccount = await withRetry<any>(() => this.server.getAccount(adminKeypair.publicKey()));
 
     const tx = new TransactionBuilder(adminAccount, {
-      fee: '100',
+      fee: this.getBaseFee(),
       networkPassphrase: this.getNetworkPassphrase(),
     })
       .addOperation(this.contract.call("cleanup_expired_funds"))
@@ -518,7 +531,7 @@ export class AidClient {
   ): Promise<OfflineEnvelope> {
     const sourceAccount = await this.server.getAccount(sourcePublicKey);
     const tx = new TransactionBuilder(sourceAccount, {
-      fee: '100',
+      fee: this.getBaseFee(),
       networkPassphrase: this.getNetworkPassphrase(),
     })
       .addOperation(
@@ -551,7 +564,7 @@ export class AidClient {
   ): Promise<OfflineEnvelope> {
     const sourceAccount = await this.server.getAccount(sourcePublicKey);
     const tx = new TransactionBuilder(sourceAccount, {
-      fee: '100',
+      fee: this.getBaseFee(),
       networkPassphrase: this.getNetworkPassphrase(),
     })
       .addOperation(
