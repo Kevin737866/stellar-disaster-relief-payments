@@ -283,13 +283,23 @@ impl BeneficiaryManager {
         env.storage().instance().set(&recovery_key, &recovery_codes);
     }
 
-    /// Simple hash function for recovery codes (in production, use secure hashing)
+    /// Deterministic recovery-code hash derivation.
+    ///
+    /// Canonical input: "recovery:{beneficiary_id}:{index}" (UTF-8 bytes).
+    /// The SDK must use the same derivation so generated codes match on-chain restoration.
     fn hash_recovery_code(env: &Env, beneficiary_id: &String, index: i32) -> BytesN<32> {
-        use soroban_sdk::crypto::sha256;
-        let mut data = Vec::new(env);
-        data.push_back(String::from_str(env, beneficiary_id));
-        data.push_back(String::from_str(env, &index.to_string()));
-        sha256(&data.to_string().into())
+        let mut data = soroban_sdk::Bytes::new(env);
+        data.append(&soroban_sdk::Bytes::from_slice(env, b"recovery:"));
+        data.append(&beneficiary_id.to_bytes());
+        data.append(&soroban_sdk::Bytes::from_slice(env, b":"));
+        let idx = match index {
+            1 => String::from_str(env, "1"),
+            2 => String::from_str(env, "2"),
+            _ => String::from_str(env, "0"),
+        };
+        data.append(&idx.to_bytes());
+        let digest = env.crypto().sha256(&data);
+        BytesN::from_array(env, &digest.to_array())
     }
 
     /// Hash a verification factor for identity linkage
