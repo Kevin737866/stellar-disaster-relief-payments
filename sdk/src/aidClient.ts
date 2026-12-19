@@ -261,6 +261,20 @@ export class AidClient {
   /**
    * Monitor fund pool status
    */
+  private toBigIntAmount(value: unknown, field: string): bigint {
+    if (typeof value === 'bigint') return value;
+    if (typeof value === 'number') {
+      if (!Number.isFinite(value) || !Number.isInteger(value)) {
+        throw new Error(`Invalid ${field}: expected integer-compatible amount`);
+      }
+      return BigInt(value);
+    }
+    if (typeof value === 'string' && /^-?\d+$/.test(value.trim())) {
+      return BigInt(value.trim());
+    }
+    throw new Error(`Invalid ${field}: unsupported amount type ${typeof value}`);
+  }
+
   async monitorFundPool(fundId: string): Promise<{
     totalAmount: string;
     releasedAmount: string;
@@ -273,16 +287,16 @@ export class AidClient {
       throw new Error(`Fund ${fundId} not found`);
     }
 
-    const totalAmount = BigInt(fund.totalAmount);
-    const releasedAmount = BigInt(fund.releasedAmount);
+    const totalAmount = this.toBigIntAmount((fund as any).totalAmount, 'totalAmount');
+    const releasedAmount = this.toBigIntAmount((fund as any).releasedAmount, 'releasedAmount');
     const remainingAmount = totalAmount - releasedAmount;
 
     return {
-      totalAmount: fund.totalAmount,
-      releasedAmount: fund.releasedAmount,
+      totalAmount: totalAmount.toString(),
+      releasedAmount: releasedAmount.toString(),
       remainingAmount: remainingAmount.toString(),
-      isActive: fund.isActive,
-      expiresAt: fund.expiresAt
+      isActive: Boolean((fund as any).isActive),
+      expiresAt: Number((fund as any).expiresAt)
     };
   }
 
@@ -467,6 +481,13 @@ export class AidClient {
   /**
    * Build an unsigned transaction for deploying an emergency fund.
    * Returns an OfflineEnvelope that can be signed offline and submitted later.
+   *
+   * Timeout choice: uses `setTimeout(0)` (no time bounds) intentionally for
+   * offline/air-gapped signing flows where the transaction may be signed and
+   * transported before submission. Trade-off: the envelope does not expire at
+   * the transaction layer, so operators should control staleness via external
+   * process controls (custody window, nonce/sequence management, and rejection of
+   * stale envelopes at submission time).
    */
   async buildOfflineDeployFund(
     sourcePublicKey: string,
@@ -504,6 +525,12 @@ export class AidClient {
 
   /**
    * Build an unsigned transaction for triggering a disbursement.
+   *
+   * Timeout choice: uses `setTimeout(0)` (no time bounds) intentionally for
+   * offline/air-gapped signing flows where signing/submission may be delayed.
+   * Trade-off: no transaction-level expiry means callers must manage replay/
+   * staleness operationally (sequence checks, controlled transport, and explicit
+   * submission windows).
    */
   async buildOfflineDisbursement(
     sourcePublicKey: string,
