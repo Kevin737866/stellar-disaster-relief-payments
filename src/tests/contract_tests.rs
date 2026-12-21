@@ -1211,3 +1211,219 @@ mod batch_disbursement_tests {
         assert_eq!(released, U256::from_u64(&env, 250)); // 200 batch + 50 single
     }
 }
+
+// ── AidRegistry — Expiry Enforcement ────────────────────────────────────────
+
+mod fund_expiry_tests {
+    use super::*;
+    use crate::AidRegistry;
+    use soroban_sdk::{testutils::Ledger as _, U256, Vec};
+
+    fn setup_expiring_fund(env: &Env, ttl_secs: u64) -> (Address, Address, String) {
+        let admin = Address::generate(env);
+        let signer = Address::generate(env);
+        let fund_id = String::from_str(env, "fund_expiry_test");
+
+        let contract_id = env.register_contract(None, AidRegistry);
+        let client = crate::AidRegistryClient::new(env, &contract_id);
+
+        let mut signers: Vec<Address> = Vec::new(env);
+        signers.push_back(signer.clone());
+
+        client.create_fund(
+            &admin,
+            &fund_id,
+            &String::from_str(env, "Expiring Fund"),
+            &String::from_str(env, "Fund used to test expiry enforcement"),
+            &U256::from_u64(env, 10_000),
+            &String::from_str(env, "manual"),
+            &String::from_str(env, "global"),
+            &(env.ledger().timestamp() + ttl_secs),
+            &signers,
+            &1u32,
+        );
+
+        (admin, signer, fund_id)
+    }
+
+    fn advance_past_expiry(env: &Env, ttl_secs: u64) {
+        env.ledger().set_timestamp(env.ledger().timestamp() + ttl_secs + 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "Fund has expired")]
+    fn test_submit_disbursement_rejects_expired_fund_before_cleanup() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (admin, signer, fund_id) = setup_expiring_fund(&env, 100);
+        let contract_id = env.register_contract(None, AidRegistry);
+        let client = crate::AidRegistryClient::new(&env, &contract_id);
+
+        // Recreate the fund on the contract instance used by the client.
+        let mut signers: Vec<Address> = Vec::new(&env);
+        signers.push_back(signer.clone());
+        client.create_fund(
+            &admin,
+            &fund_id,
+            &String::from_str(&env, "Expiring Fund"),
+            &String::from_str(&env, "desc"),
+            &U256::from_u64(&env, 10_000),
+            &String::from_str(&env, "manual"),
+            &String::from_str(&env, "global"),
+            &(env.ledger().timestamp() + 100),
+            &signers,
+            &1u32,
+        );
+
+        advance_past_expiry(&env, 100);
+
+        let beneficiary = Address::generate(&env);
+        let mut approvers: Vec<Address> = Vec::new(&env);
+        approvers.push_back(signer);
+        client.submit_disbursement(
+            &admin,
+            &fund_id,
+            &beneficiary,
+            &U256::from_u64(&env, 50),
+            &String::from_str(&env, "late disbursement"),
+            &approvers,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "Fund has expired")]
+    fn test_submit_batch_disbursement_rejects_expired_fund_before_cleanup() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (admin, signer, fund_id) = setup_expiring_fund(&env, 100);
+        let contract_id = env.register_contract(None, AidRegistry);
+        let client = crate::AidRegistryClient::new(&env, &contract_id);
+
+        let mut signers: Vec<Address> = Vec::new(&env);
+        signers.push_back(signer.clone());
+        client.create_fund(
+            &admin,
+            &fund_id,
+            &String::from_str(&env, "Expiring Fund"),
+            &String::from_str(&env, "desc"),
+            &U256::from_u64(&env, 10_000),
+            &String::from_str(&env, "manual"),
+            &String::from_str(&env, "global"),
+            &(env.ledger().timestamp() + 100),
+            &signers,
+            &1u32,
+        );
+
+        advance_past_expiry(&env, 100);
+
+        let mut entries: Vec<(Address, U256, String)> = Vec::new(&env);
+        entries.push_back((
+            Address::generate(&env),
+            U256::from_u64(&env, 100),
+            String::from_str(&env, "late batch"),
+        ));
+        let mut approvers: Vec<Address> = Vec::new(&env);
+        approvers.push_back(signer);
+        client.submit_batch_disbursement(&admin, &fund_id, &entries, &approvers);
+    }
+
+    #[test]
+    #[should_panic(expected = "Fund has expired")]
+    fn test_release_path_rejects_expired_fund_before_cleanup() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (admin, signer, fund_id) = setup_expiring_fund(&env, 100);
+        let contract_id = env.register_contract(None, AidRegistry);
+        let client = crate::AidRegistryClient::new(&env, &contract_id);
+
+        let mut signers: Vec<Address> = Vec::new(&env);
+        signers.push_back(signer.clone());
+        client.create_fund(
+            &admin,
+            &fund_id,
+            &String::from_str(&env, "Expiring Fund"),
+            &String::from_str(&env, "desc"),
+            &U256::from_u64(&env, 10_000),
+            &String::from_str(&env, "manual"),
+            &String::from_str(&env, "global"),
+            &(env.ledger().timestamp() + 100),
+            &signers,
+            &1u32,
+        );
+
+        advance_past_expiry(&env, 100);
+
+        // Release path must enforce expiry even though cleanup was never called.
+        client.release_funds(&admin, &fund_id, &U256::from_u64(&env, 10));
+    }
+
+    #[test]
+    #[should_panic(expected = "Fund has expired")]
+    fn test_recall_path_rejects_expired_fund_before_cleanup() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (admin, signer, fund_id) = setup_expiring_fund(&env, 100);
+        let contract_id = env.register_contract(None, AidRegistry);
+        let client = crate::AidRegistryClient::new(&env, &contract_id);
+
+        let mut signers: Vec<Address> = Vec::new(&env);
+        signers.push_back(signer.clone());
+        client.create_fund(
+            &admin,
+            &fund_id,
+            &String::from_str(&env, "Expiring Fund"),
+            &String::from_str(&env, "desc"),
+            &U256::from_u64(&env, 10_000),
+            &String::from_str(&env, "manual"),
+            &String::from_str(&env, "global"),
+            &(env.ledger().timestamp() + 100),
+            &signers,
+            &1u32,
+        );
+
+        advance_past_expiry(&env, 100);
+
+        // Recall path must enforce expiry even though cleanup was never called.
+        client.recall_funds(&admin, &fund_id);
+    }
+
+    #[test]
+    fn test_cleanup_expired_funds_marks_fund_inactive_and_matches_predicate() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (admin, signer, fund_id) = setup_expiring_fund(&env, 100);
+        let contract_id = env.register_contract(None, AidRegistry);
+        let client = crate::AidRegistryClient::new(&env, &contract_id);
+
+        let mut signers: Vec<Address> = Vec::new(&env);
+        signers.push_back(signer.clone());
+        client.create_fund(
+            &admin,
+            &fund_id,
+            &String::from_str(&env, "Expiring Fund"),
+            &String::from_str(&env, "desc"),
+            &U256::from_u64(&env, 10_000),
+            &String::from_str(&env, "manual"),
+            &String::from_str(&env, "global"),
+            &(env.ledger().timestamp() + 100),
+            &signers,
+            &1u32,
+        );
+
+        // Before expiry the fund is active and the shared predicate agrees.
+        let (is_active, _, _, _, _) = client.get_fund_status(&fund_id);
+        assert!(is_active);
+        assert!(client.is_fund_usable(&fund_id));
+
+        advance_past_expiry(&env, 100);
+
+        // Predicate reports unusable immediately, before cleanup runs.
+        assert!(!client.is_fund_usable(&fund_id));
+
+        // Cleanup transitions the stored flag to inactive.
+        client.cleanup_expired_funds(&admin);
+        let (is_active_after, _, _, _, _) = client.get_fund_status(&fund_id);
+        assert!(!is_active_after);
+        assert!(!client.is_fund_usable(&fund_id));
+    }
+}
