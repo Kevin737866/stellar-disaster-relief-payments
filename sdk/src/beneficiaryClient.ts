@@ -297,14 +297,22 @@ export class BeneficiaryClient {
   }
 
   /**
-   * Update beneficiary location
+   * Update beneficiary location.
+   *
+   * Mirrors the on-chain `update_location` entrypoint: when the contract's
+   * corroboration policy is enabled, pass `corroboratorSecret` (an NGO-held
+   * keypair secret) so the update carries a signed corroborator address.
    */
   async updateLocation(
     beneficiaryKey: string,
     beneficiaryId: string,
-    newLocation: string
+    newLocation: string,
+    corroboratorSecret?: string
   ): Promise<string> {
     const beneficiaryKeypair = Keypair.fromSecret(beneficiaryKey);
+    const corroboratorKeypair = corroboratorSecret
+      ? Keypair.fromSecret(corroboratorSecret)
+      : null;
     const beneficiaryAccount = await withRetry<any>(() => this.server.getAccount(beneficiaryKeypair.publicKey()));
 
     const tx = new TransactionBuilder(beneficiaryAccount, {
@@ -317,7 +325,11 @@ export class BeneficiaryClient {
           ...[
             new Address(beneficiaryKeypair.publicKey()).toScVal(),
             nativeToScVal(beneficiaryId),
-            nativeToScVal(newLocation)
+            nativeToScVal(newLocation),
+            // Option<Address>: Some(corroborator) or void for None.
+            corroboratorKeypair
+              ? new Address(corroboratorKeypair.publicKey()).toScVal()
+              : nativeToScVal(null),
           ]
         )
       )
@@ -325,6 +337,9 @@ export class BeneficiaryClient {
       .build();
 
     tx.sign(beneficiaryKeypair);
+    if (corroboratorKeypair) {
+      tx.sign(corroboratorKeypair);
+    }
     const result = await withRetry<any>(() => this.server.sendTransaction(tx));
     
     if (result.status === 'SUCCESS') {

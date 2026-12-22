@@ -1,12 +1,30 @@
 //! Beneficiary identity, recovery-code, and offline access restoration.
 //!
-//! Operational guarantees, expiry rules, reconciliation steps, and known
-//! abuse-resistance gaps (including the current deterministic recovery-code
-//! format) are documented in `docs/offline-flows.md`.
+//! Operational guarantees, expiry rules, reconciliation steps, and remaining
+//! abuse-resistance gaps are documented in `docs/offline-flows.md`.
+//!
+//! Module-level security posture:
+//! - **Recovery codes (#124)** are derived with a per-code random salt:
+//!   `code_hash = SHA-256(salt || beneficiary_id || index)`. The salt is
+//!   generated on-chain from the `unique_id` nonce/sequence entropy pool and
+//!   the raw secret is returned once to the registering NGO. Remaining
+//!   assumptions (on-chain salt visibility, SDK format alignment) are listed
+//!   in `docs/offline-flows.md`.
+//! - **Location updates (#123)** are rate-limited and policy-gated. An
+//!   admin-settable flag can require NGO corroboration for a location
+//!   change, and every accepted change publishes an event carrying the
+//!   beneficiary id, previous location, new location, and whether it was
+//!   corroborated.
+//! - **Geofence checks (#122)** use the f64 Haversine helpers in
+//!   `crate::geo` (`GeoPoint::distance_to`, `GeofenceZone::contains`), giving
+//!   metre-level accuracy with an **inclusive** zone boundary. The legacy
+//!   scaled-integer (1e6 microdegree) input path remains supported via
+//!   `GeoPoint::from_scaled_i64`.
 
-use soroban_sdk::{contract, contractimpl, Address, Env, Symbol, String, Vec, Map, U256, u64, BytesN, panic_with_error};
+use soroban_sdk::{contract, contractimpl, Address, Bytes, Env, Symbol, String, Vec, Map, U256, BytesN, panic_with_error};
 use crate::unique_id::*;
 use crate::rbac::{self, ROLE_NGO, ROLE_ADMIN};
+use crate::geo::{GeoPoint, GeofenceZone as StdGeofenceZone};
 
 #[contract]
 pub struct BeneficiaryManager;
@@ -77,7 +95,7 @@ pub struct BeneficiaryProfile {
     pub family_size: u32,
     pub special_needs: Vec<String>, // Use category codes (e.g. "medical"); no free-text PII
     pub trust_score: u32,           // 0–100 aggregate; no raw behavioural data on-chain
-    pub identity: Option<BeneficiaryIdentity>, // Links to hashed-factor identity record
+    pub identity_hash: Option<BytesN<32>>, // Links to the hashed-factor BeneficiaryIdentity record
 }
 
 /// An individual identity factor stored on-chain.
@@ -108,9 +126,27 @@ pub struct VerificationFactor {
     pub verified_at: u64,
 }
 
+/// A single-use recovery code for offline access restoration.
+///
+/// # Derivation (#124)
+///
+/// `code_hash` is `SHA-256(salt || beneficiary_id || index)` where `salt` is a
+/// per-code random value drawn from the `unique_id` nonce/sequence entropy
+/// pool. The hash therefore cannot be recomputed from public, predictable
+/// inputs (beneficiary id and index) alone. The raw secret handed to the
+/// beneficiary is the salt string itself; `restore_access` re-derives the
+/// hash from the presented secret plus the stored `beneficiary_id`/`index`.
+///
+/// The salt is stored on-chain next to the hash, so a ledger observer with
+/// read access can reconstruct the code value; treat the on-chain record as
+/// the delivery/audit handle, not as a secret store. Production deployments
+/// should generate codes off-chain and persist hashes only (see
+/// `docs/offline-flows.md`, known gaps).
 #[derive(Clone)]
 pub struct RecoveryCode {
     pub beneficiary_id: String,
+    pub salt: String,      // Random per-code salt used in the hash derivation
+    pub index: u32,        // Position of this code within the generated set
     pub code_hash: BytesN<32>,
     pub created_at: u64,
     pub expires_at: u64,
@@ -139,6 +175,30 @@ pub struct TemporaryCredential {
 /// Type alias for backward compatibility
 pub type GeofenceZone = StdGeofenceZone;
 
+/// Minimum ledger seconds between location changes for the same beneficiary
+/// (#123). One change per 24 hours by default; operators can tighten or relax
+/// this with [`BeneficiaryManager::set_location_rate_limit`].
+pub const DEFAULT_LOCATION_UPDATE_MIN_INTERVAL_SECS: u64 = 86_400;
+
+/// Per-beneficiary timestamp of the most recent accepted location change.
+const LOCATION_UPDATE_TS_KEY: &str = "location_update_ts";
+
+/// Admin-settable flag: when `true`, location changes need NGO corroboration.
+const LOCATION_CORROBORATION_REQUIRED_KEY: &str = "location_corroboration_required";
+
+/// Admin-settable minimum interval (ledger seconds) between location changes.
+const LOCATION_RATE_LIMIT_KEY: &str = "location_rate_limit_secs";
+
+/// Complete beneficiary view combining the stored operational profile with the
+/// canonical pseudonymous identity record.
+///
+/// This is the recommended way to access beneficiary data.
+#[derive(Clone)]
+pub struct BeneficiaryComplete {
+    pub profile: BeneficiaryProfile,
+    pub identity: Option<BeneficiaryIdentity>,
+}
+
 #[derive(Clone)]
 pub struct SocialRecoveryRequest {
     pub beneficiary_id_hash: BytesN<32>,
@@ -165,7 +225,7 @@ impl BeneficiaryManager {
         family_size: u32,
         special_needs: Vec<String>,
         verification_factors: Vec<VerificationFactor>,
-    ) {
+    ) -> Vec<String> {
         registrar.require_auth();
         rbac::require_role(&env, &registrar, ROLE_NGO);
         
@@ -248,39 +308,50 @@ impl BeneficiaryManager {
             (beneficiary_id.clone(), wallet_address),
         );
 
-        // Generate recovery codes for account restoration
-        Self::generate_recovery_codes(&env, beneficiary_id);
+        // Generate recovery codes for account restoration and hand the raw
+        // secrets (the per-code salts) back to the registering NGO for
+        // off-band delivery to the beneficiary (#124).
+        Self::generate_recovery_codes(&env, beneficiary_id)
     }
 
     /// Generate recovery codes for offline access restoration.
     ///
-    /// Three single-use codes are stored with 30/60/90-day expiry. The current
-    /// hash is deterministic from the beneficiary ID and index, so this is not
-    /// a production-grade secret; see `docs/offline-flows.md` (known gaps).
-    fn generate_recovery_codes(env: &Env, beneficiary_id: String) {
+    /// Three single-use codes are stored with 30/60/90-day expiry. Each code
+    /// hash is `SHA-256(salt || beneficiary_id || index)` where the salt is a
+    /// fresh random value per code (#124), so hashes are not derivable from
+    /// public beneficiary data. Returns the three raw secrets (salt strings)
+    /// in index order for off-band delivery.
+    fn generate_recovery_codes(env: &Env, beneficiary_id: String) -> Vec<String> {
         let recovery_key = Symbol::new(env, "recovery_codes");
         let mut recovery_codes: Map<String, Vec<RecoveryCode>> = env.storage().instance()
             .get(&recovery_key)
             .unwrap_or(Map::new(env));
         
         let mut codes = Vec::new(env);
+        let mut secrets = Vec::new(env);
         let current_time = env.ledger().timestamp();
         
         // Generate 3 recovery codes with different expiry times
-        for i in 0..3 {
-            let code_hash = Self::hash_recovery_code(env, &beneficiary_id, i);
+        for i in 0..3u32 {
+            let salt = Self::generate_recovery_salt(env);
+            let code_hash = Self::derive_recovery_code_hash(env, &salt, &beneficiary_id, i);
             let recovery_code = RecoveryCode {
                 beneficiary_id: beneficiary_id.clone(),
+                salt: salt.clone(),
+                index: i,
                 code_hash,
                 created_at: current_time,
-                expires_at: current_time + (86400 * (i + 1) * 30), // 30, 60, 90 days
+                expires_at: current_time + (86_400u64 * (i as u64 + 1) * 30), // 30, 60, 90 days
                 is_used: false,
             };
             codes.push_back(recovery_code);
+            secrets.push_back(salt);
         }
         
         recovery_codes.set(beneficiary_id, codes);
         env.storage().instance().set(&recovery_key, &recovery_codes);
+
+        secrets
     }
 
     /// Deterministic recovery-code hash derivation.
@@ -320,7 +391,6 @@ impl BeneficiaryManager {
         provided_factors: Vec<VerificationFactor>,
     ) -> bool {
         verifier.require_auth();
-        crate::rbac::require_any_role(&env, &verifier, crate::rbac::ROLE_NGO | crate::rbac::ROLE_ADMIN);
         crate::rbac::require_any_role(&env, &verifier, crate::rbac::ROLE_NGO | crate::rbac::ROLE_ADMIN);
         
         let beneficiaries_key = Symbol::new(&env, "beneficiaries");
@@ -382,12 +452,18 @@ impl BeneficiaryManager {
         }
     }
 
-    /// Restore access using recovery code
+    /// Restore access using a recovery code.
+    ///
+    /// The caller presents the raw secret (the per-code salt issued at
+    /// registration). The contract re-derives
+    /// `SHA-256(secret || beneficiary_id || index)` from the stored
+    /// `beneficiary_id`/`index` of each outstanding code and accepts the
+    /// first unused, unexpired match (#124).
     /// Updates BOTH profile (deprecated wallet_address) AND identity (canonical wallet_address)
     pub fn restore_access(
         env: Env,
         beneficiary_id: String,
-        recovery_code: BytesN<32>,
+        recovery_secret: String,
         new_wallet: Address,
     ) -> bool {
         new_wallet.require_auth();
@@ -399,14 +475,25 @@ impl BeneficiaryManager {
         let current_time = env.ledger().timestamp();
         
         if let Some(mut codes) = recovery_codes.get(beneficiary_id.clone()) {
-            for mut code in codes.iter() {
-                if code.code_hash == recovery_code 
-                    && !code.is_used 
+            let mut used_index: Option<u32> = None;
+            for idx in 0..codes.len() {
+                let mut code = codes.get(idx).unwrap();
+                let expected_hash = Self::derive_recovery_code_hash(
+                    &env,
+                    &recovery_secret,
+                    &code.beneficiary_id,
+                    code.index,
+                );
+                if code.code_hash == expected_hash
+                    && !code.is_used
                     && current_time <= code.expires_at {
-                    
-                    // Mark code as used
+
+                    // Mark code as used and persist the whole set so the
+                    // single-use guarantee survives this transaction.
                     code.is_used = true;
-                    
+                    codes.set(idx, code);
+                    used_index = Some(idx);
+
                     // Update beneficiary wallet address in profile (deprecated field)
                     let beneficiaries_key = Symbol::new(&env, "beneficiaries");
                     let mut beneficiaries: Map<String, BeneficiaryProfile> = env.storage().instance()
@@ -418,15 +505,21 @@ impl BeneficiaryManager {
                         profile.last_verified = current_time;
                         beneficiaries.set(beneficiary_id.clone(), profile.clone());
                         env.storage().instance().set(&beneficiaries_key, &beneficiaries);
-                        
+
                         // Update canonical identity
                         if let Some(id_hash) = profile.identity_hash {
                             Self::update_identity_wallet(&env, &id_hash, &new_wallet);
                         }
                     }
 
-                    return true;
+                    break;
                 }
+            }
+
+            if used_index.is_some() {
+                recovery_codes.set(beneficiary_id.clone(), codes);
+                env.storage().instance().set(&recovery_key, &recovery_codes);
+                return true;
             }
         }
 
@@ -551,36 +644,123 @@ impl BeneficiaryManager {
         }
     }
 
-    /// Update beneficiary location (for tracking displacement)
+    /// Update beneficiary location (for tracking displacement).
+    ///
+    /// Abuse-resistance controls (#123) on top of the existing authentication
+    /// (beneficiary signature + `ROLE_RECIPIENT` + wallet ownership):
+    ///
+    /// 1. **Rate limit** — a second change for the same beneficiary within the
+    ///    configured minimum interval (default 24h,
+    ///    [`DEFAULT_LOCATION_UPDATE_MIN_INTERVAL_SECS`]) panics.
+    /// 2. **Corroboration policy** — when the admin-settable flag is enabled,
+    ///    the change must carry a corroborator address that signs the
+    ///    transaction and holds `ROLE_NGO`.
+    /// 3. **Observable event log** — every accepted change publishes
+    ///    `("beneficiary", "location_updated")` with the beneficiary id, the
+    ///    previous location, the new location, and whether the change was
+    ///    corroborated.
     pub fn update_location(
         env: Env,
         beneficiary: Address,
         beneficiary_id: String,
         new_location: String,
+        corroborator: Option<Address>,
     ) {
         beneficiary.require_auth();
         crate::rbac::require_role(&env, &beneficiary, crate::rbac::ROLE_RECIPIENT);
-        crate::rbac::require_role(&env, &beneficiary, crate::rbac::ROLE_RECIPIENT);
-        
+
         let beneficiaries_key = Symbol::new(&env, "beneficiaries");
         let mut beneficiaries: Map<String, BeneficiaryProfile> = env.storage().instance()
             .get(&beneficiaries_key)
             .unwrap_or(Map::new(&env));
-        
+
         if let Some(mut profile) = beneficiaries.get(beneficiary_id.clone()) {
             if profile.wallet_address != beneficiary {
                 panic!("Unauthorized: caller is not the beneficiary");
             }
+
+            // Policy gate: optionally require an NGO-corroborated change.
+            let corroboration_required: bool = env.storage().instance()
+                .get(&Symbol::new(&env, LOCATION_CORROBORATION_REQUIRED_KEY))
+                .unwrap_or(false);
+            let mut corroborated = false;
+            if corroboration_required {
+                match corroborator {
+                    Some(corr) => {
+                        corr.require_auth();
+                        crate::rbac::require_role(&env, &corr, crate::rbac::ROLE_NGO);
+                        corroborated = true;
+                    }
+                    None => panic_with_error!(&env, "Location update requires NGO corroboration"),
+                }
+            }
+
+            // Rate limit: at most one accepted change per interval.
+            let ts_key = Symbol::new(&env, LOCATION_UPDATE_TS_KEY);
+            let mut update_ts: Map<String, u64> = env.storage().instance()
+                .get(&ts_key)
+                .unwrap_or(Map::new(&env));
+            let now = env.ledger().timestamp();
+            let min_interval: u64 = env.storage().instance()
+                .get(&Symbol::new(&env, LOCATION_RATE_LIMIT_KEY))
+                .unwrap_or(DEFAULT_LOCATION_UPDATE_MIN_INTERVAL_SECS);
+            if let Some(last) = update_ts.get(beneficiary_id.clone()) {
+                if now < last.saturating_add(min_interval) {
+                    panic_with_error!(&env, "Location update rate limit exceeded");
+                }
+            }
+
+            let previous_location = profile.location.clone();
             profile.location = new_location.clone();
-            profile.last_verified = env.ledger().timestamp();
+            profile.last_verified = now;
             beneficiaries.set(beneficiary_id.clone(), profile);
             env.storage().instance().set(&beneficiaries_key, &beneficiaries);
 
+            update_ts.set(beneficiary_id.clone(), now);
+            env.storage().instance().set(&ts_key, &update_ts);
+
             env.events().publish(
                 (Symbol::new(&env, "beneficiary"), Symbol::new(&env, "location_updated")),
-                (beneficiary_id, new_location),
+                (beneficiary_id, previous_location, new_location, corroborated),
             );
         }
+    }
+
+    /// Enable or disable the corroboration requirement for location changes.
+    ///
+    /// Part of the #123 policy hook: when `required` is `true`, every
+    /// [`BeneficiaryManager::update_location`] call must carry an NGO
+    /// corroborator. Admin-only.
+    pub fn set_location_corroboration_required(env: Env, admin: Address, required: bool) {
+        admin.require_auth();
+        rbac::require_role(&env, &admin, ROLE_ADMIN);
+        env.storage().instance()
+            .set(&Symbol::new(&env, LOCATION_CORROBORATION_REQUIRED_KEY), &required);
+    }
+
+    /// Set the minimum interval (ledger seconds) between location changes.
+    ///
+    /// Part of the #123 policy hook. Values are clamped to at least one
+    /// ledger second so the rate limit can never be disabled by passing a
+    /// zero. Admin-only.
+    pub fn set_location_rate_limit(env: Env, admin: Address, min_interval_secs: u64) {
+        admin.require_auth();
+        rbac::require_role(&env, &admin, ROLE_ADMIN);
+        let clamped = min_interval_secs.max(1);
+        env.storage().instance()
+            .set(&Symbol::new(&env, LOCATION_RATE_LIMIT_KEY), &clamped);
+    }
+
+    /// Read the location-change policy: (corroboration required, minimum
+    /// interval seconds). Exposed for operators and tests (#123).
+    pub fn get_location_policy(env: Env) -> (bool, u64) {
+        let required: bool = env.storage().instance()
+            .get(&Symbol::new(&env, LOCATION_CORROBORATION_REQUIRED_KEY))
+            .unwrap_or(false);
+        let min_interval: u64 = env.storage().instance()
+            .get(&Symbol::new(&env, LOCATION_RATE_LIMIT_KEY))
+            .unwrap_or(DEFAULT_LOCATION_UPDATE_MIN_INTERVAL_SECS);
+        (required, min_interval)
     }
 
     /// Deactivate beneficiary (e.g., when they leave the program)
@@ -895,7 +1075,6 @@ impl BeneficiaryManager {
     ) -> BytesN<32> {
         owner.require_auth();
         crate::rbac::require_role(&env, &owner, crate::rbac::ROLE_RECIPIENT);
-        crate::rbac::require_role(&env, &owner, crate::rbac::ROLE_RECIPIENT);
         
         let identities_key = Symbol::new(&env, "identities");
         let mut identities: Map<BytesN<32>, BeneficiaryIdentity> = env.storage().persistent()
@@ -985,7 +1164,6 @@ impl BeneficiaryManager {
     ) -> (bool, bool) { // (is_valid, is_duress)
         owner.require_auth();
         crate::rbac::require_role(&env, &owner, crate::rbac::ROLE_RECIPIENT);
-        crate::rbac::require_role(&env, &owner, crate::rbac::ROLE_RECIPIENT);
         use soroban_sdk::crypto::sha256;
         
         let identities_key = Symbol::new(&env, "identities");
@@ -1012,8 +1190,21 @@ impl BeneficiaryManager {
         (true, false)
     }
 
-    /// Check if identity is within safe geofence zone
-    /// Uses standardized GeoPoint for coordinates (f64 degrees)
+    /// Check if identity is within a safe geofence zone.
+    ///
+    /// # Precision and boundary semantics (#122)
+    ///
+    /// Distance is computed with the shared f64 Haversine implementation in
+    /// `crate::geo` (`GeoPoint::distance_to`, WGS84 mean radius 6371 km), not
+    /// a coarse integer approximation. Accuracy is metre-level for camp-scale
+    /// radii: the residual error of the Haversine model itself (a spherical
+    /// approximation of the WGS84 ellipsoid) is well under 0.5% of the
+    /// computed distance, and f64 arithmetic keeps rounding error negligible
+    /// relative to that. Zone containment is **boundary-inclusive** and
+    /// delegated to [`crate::geo::GeofenceZone::contains`], so a point at
+    /// exactly `radius_meters` from the centre is inside the zone. Invalid
+    /// (non-finite or out-of-range) coordinates fail closed: the check
+    /// returns `false` instead of clamping to a fabricated point.
     pub fn check_geofence(
         env: Env,
         id_hash: BytesN<32>,
@@ -1030,18 +1221,124 @@ impl BeneficiaryManager {
             None => return false,
         };
         
-        let current_point = GeoPoint::new(current_latitude, current_longitude).unwrap_or(GeoPoint::new(0.0, 0.0).unwrap());
+        let current_point = match GeoPoint::new(current_latitude, current_longitude) {
+            Ok(point) => point,
+            Err(_) => return false,
+        };
         
-        // Check if within any safe zone
-        for zone in identity.geofence_zones.iter() {
-            if zone.is_safe {
-                if zone.contains(&current_point) {
-                    return true;
-                }
+        Self::zone_set_contains_safe(&identity.geofence_zones, &current_point)
+    }
+
+    /// Check geofence membership using the legacy scaled-integer coordinate
+    /// representation (1e6 microdegrees, `GeoPoint::from_scaled_i64`).
+    ///
+    /// Kept for migrated callers that still hold scaled coordinates; the
+    /// conversion to f64 degrees is lossless to within microdegree rounding
+    /// (~0.1 m), so containment results match [`BeneficiaryManager::check_geofence`].
+    pub fn check_geofence_scaled(
+        env: Env,
+        id_hash: BytesN<32>,
+        current_lat_scaled: i64,
+        current_lng_scaled: i64,
+    ) -> bool {
+        let identities_key = Symbol::new(&env, "identities");
+        let identities: Map<BytesN<32>, BeneficiaryIdentity> = env.storage().persistent()
+            .get(&identities_key)
+            .unwrap_or(Map::new(&env));
+        
+        let identity = match identities.get(id_hash) {
+            Some(id) => id,
+            None => return false,
+        };
+        
+        let current_point = GeoPoint::from_scaled_i64(current_lat_scaled, current_lng_scaled);
+        
+        Self::zone_set_contains_safe(&identity.geofence_zones, &current_point)
+    }
+
+    /// Containment for a stored zone set: a point is inside when any zone
+    /// flagged safe contains it under the shared inclusive-boundary rule.
+    fn zone_set_contains_safe(zones: &Vec<GeofenceZone>, point: &GeoPoint) -> bool {
+        for zone in zones.iter() {
+            if zone.is_safe && zone.contains(point) {
+                return true;
             }
         }
-        
         false
+    }
+
+    /// Great-circle distance in kilometres between two points given in f64
+    /// degrees (#122).
+    ///
+    /// Replaces the former rough integer approximation used for geofence
+    /// safety checks. Implemented with the shared f64 Haversine helper
+    /// (`crate::geo::GeoPoint::distance_to`); accuracy is metre-level for
+    /// camp-scale distances (see [`BeneficiaryManager::check_geofence`] for
+    /// the documented precision limits). Out-of-range or non-finite inputs
+    /// fail closed by returning `f64::INFINITY`, which no finite radius can
+    /// contain.
+    pub fn calculate_distance_km(
+        env: Env,
+        latitude_a: f64,
+        longitude_a: f64,
+        latitude_b: f64,
+        longitude_b: f64,
+    ) -> f64 {
+        let point_a = match GeoPoint::new(latitude_a, longitude_a) {
+            Ok(point) => point,
+            Err(_) => return f64::INFINITY,
+        };
+        let point_b = match GeoPoint::new(latitude_b, longitude_b) {
+            Ok(point) => point,
+            Err(_) => return f64::INFINITY,
+        };
+        point_a.distance_to(&point_b)
+    }
+
+    /// Great-circle distance in kilometres for the legacy scaled-integer
+    /// coordinate representation (1e6 microdegrees) (#122).
+    ///
+    /// Inputs are converted with `GeoPoint::from_scaled_i64` and then measured
+    /// with the same f64 Haversine path as
+    /// [`BeneficiaryManager::calculate_distance_km`], so migrated callers keep
+    /// metre-level accuracy without changing their stored formats.
+    pub fn calculate_distance_scaled_km(
+        env: Env,
+        lat_a_scaled: i64,
+        lng_a_scaled: i64,
+        lat_b_scaled: i64,
+        lng_b_scaled: i64,
+    ) -> f64 {
+        let point_a = GeoPoint::from_scaled_i64(lat_a_scaled, lng_a_scaled);
+        let point_b = GeoPoint::from_scaled_i64(lat_b_scaled, lng_b_scaled);
+        point_a.distance_to(&point_b)
+    }
+
+    /// Boundary-inclusive geofence containment for an ad-hoc centre/radius
+    /// pair (#122).
+    ///
+    /// Returns `true` when the point's Haversine distance from the centre is
+    /// less than or equal to `radius_meters` — the exact semantics of
+    /// [`crate::geo::GeofenceZone::contains`] — so callers probing zone edges
+    /// observe the same inclusive result as stored-zone checks. Invalid
+    /// centre or point coordinates fail closed with `false`.
+    pub fn geofence_point_within(
+        env: Env,
+        center_latitude: f64,
+        center_longitude: f64,
+        radius_meters: u32,
+        point_latitude: f64,
+        point_longitude: f64,
+    ) -> bool {
+        let center = match GeoPoint::new(center_latitude, center_longitude) {
+            Ok(point) => point,
+            Err(_) => return false,
+        };
+        let point = match GeoPoint::new(point_latitude, point_longitude) {
+            Ok(point) => point,
+            Err(_) => return false,
+        };
+        center.distance_to(&point) <= (radius_meters as f64 / 1000.0)
     }
 
     /// Update trust score based on activity
@@ -1053,7 +1350,6 @@ impl BeneficiaryManager {
         is_positive: bool,
     ) {
         reviewer.require_auth();
-        crate::rbac::require_any_role(&env, &reviewer, crate::rbac::ROLE_AUDITOR | crate::rbac::ROLE_ADMIN);
         crate::rbac::require_any_role(&env, &reviewer, crate::rbac::ROLE_AUDITOR | crate::rbac::ROLE_ADMIN);
         let identities_key = Symbol::new(&env, "identities");
         let mut identities: Map<BytesN<32>, BeneficiaryIdentity> = env.storage().persistent()
@@ -1107,13 +1403,5 @@ impl BeneficiaryManager {
             profile,
             identity,
         })
-    }
-
-    /// Complete beneficiary view combining profile + identity
-    /// This is the recommended way to access beneficiary data
-    #[derive(Clone)]
-    pub struct BeneficiaryComplete {
-        pub profile: BeneficiaryProfile,
-        pub identity: Option<BeneficiaryIdentity>,
     }
 }

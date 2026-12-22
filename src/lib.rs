@@ -26,6 +26,8 @@ mod merchant_network;
 mod cash_transfer;
 mod supply_chain_tracker;
 mod anti_fraud;
+pub mod geo;
+pub mod unique_id;
 pub mod rbac;
 
 #[cfg(test)]
@@ -40,6 +42,7 @@ pub use merchant_network::*;
 pub use cash_transfer::*;
 pub use supply_chain_tracker::*;
 pub use anti_fraud::*;
+pub use geo::*;
 pub use unique_id::*;
 
 #[contract]
