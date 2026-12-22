@@ -27,6 +27,10 @@ export interface VerificationFactor {
 
 export interface RecoveryCode {
   beneficiaryId: string;
+  /** Random per-code salt applied by the contract's salted derivation. */
+  salt?: string;
+  /** Position of this code within the generated set (0-based). */
+  index?: number;
   codeHash: string;
   createdAt: number;
   expiresAt: number;

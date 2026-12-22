@@ -212,7 +212,8 @@ These controls live in `src/beneficiary_manager.rs` and `src/geo.rs`.
   systems should mint codes off-chain and persist hashes only.
 - **SDK and contract recovery formats still differ.** The SDK's
   `generateRecoveryCodes` derives its own SHA-256 value and does not feed the
-  contract's salted derivation or its string-typed `restore_access` secret.
+  contract's salted derivation; `restoreAccess` and `updateLocation` are
+  signature-aligned with the contract (string secret, optional corroborator).
   Use the secrets returned by `register_beneficiary` until the SDK path is
   aligned (see follow-up work).
 - **Temporary credential expiry is not enforced.** `temporary_credentials`
@@ -281,9 +282,8 @@ These controls live in `src/beneficiary_manager.rs` and `src/geo.rs`.
 ## Follow-up work
 
 1. Move recovery-code minting off-chain: generate salted secrets client-side,
-   persist only their hashes on-chain, and align the SDK's
-   `generateRecoveryCodes`/`restoreAccess` with the contract's salted
-   derivation and string-typed secret argument.
+   persist only their hashes on-chain, and route the SDK's
+   `generateRecoveryCodes` through the contract's salted derivation.
 2. Verify offline payment signatures on-chain, bind the merchant ID into the
    signed payload, and reject records whose signer is not the merchant.
 3. Apply merchant limits, token checks, and spending rules at sync time.
