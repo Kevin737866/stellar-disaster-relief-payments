@@ -18,6 +18,20 @@ pub const DEVICE_RISK_WEIGHT: u32 = 20;
 /// Minimum trimmed character length expected for a non-suspicious device fingerprint
 pub const MIN_DEVICE_FINGERPRINT_LEN: usize = 10;
 
+/// Derive a severity label from a numeric risk/confidence score (0–100).
+/// - 0–29  → "low"
+/// - 30–59 → "medium"
+/// - 60–79 → "high"
+/// - 80+   → "critical"
+pub fn severity_from_score(score: u32) -> &'static str {
+    match score {
+        0..=29  => "low",
+        30..=59 => "medium",
+        60..=79 => "high",
+        _       => "critical",
+    }
+}
+
 #[contract]
 pub struct AntiFraud;
 
@@ -111,7 +125,6 @@ impl AntiFraud {
             Self::create_fraud_alert(
                 &env,
                 "duplicate_registration",
-                "high",
                 &format!("High risk registration detected for beneficiary {}", beneficiary_id),
                 vec![beneficiary_id],
                 risk_score,
@@ -420,7 +433,10 @@ impl AntiFraud {
         
         // Update risk profile
         Self::update_risk_profile(&env, &beneficiary_id, risk_score, risk_factors.len() as u32);
-        
+
+        // Record this interaction so is_suspicious_pattern has real data for future checks
+        Self::record_interaction_internal(&env, &beneficiary_id, &merchant_id);
+
         if risk_score > 60 {
             // Create suspicious transaction record
             let suspicious_tx = SuspiciousTransaction {
@@ -511,6 +527,48 @@ impl AntiFraud {
         amount > average * 3 || amount < average / 10
     }
 
+    /// Record an interaction between a beneficiary and a merchant.
+    /// Populates `interaction_patterns` so `is_suspicious_pattern` has real data to work with.
+    pub fn record_interaction(
+        env: Env,
+        caller: Address,
+        beneficiary_id: String,
+        merchant_id: String,
+    ) {
+        caller.require_auth();
+        crate::rbac::require_any_role(&env, &caller, crate::rbac::ROLE_MERCHANT | crate::rbac::ROLE_NGO | crate::rbac::ROLE_ADMIN);
+        let patterns_key = Symbol::new(&env, "interaction_patterns");
+        let mut patterns: Map<String, Map<String, u32>> = env.storage().instance()
+            .get(&patterns_key)
+            .unwrap_or(Map::new(&env));
+        let mut beneficiary_patterns: Map<String, u32> = patterns
+            .get(beneficiary_id.clone())
+            .unwrap_or(Map::new(&env));
+        let current_count: u32 = beneficiary_patterns
+            .get(merchant_id.clone())
+            .unwrap_or(0);
+        beneficiary_patterns.set(merchant_id, current_count + 1);
+        patterns.set(beneficiary_id, beneficiary_patterns);
+        env.storage().instance().set(&patterns_key, &patterns);
+    }
+
+    /// Private helper: record an interaction without auth (called from monitor_transaction internally).
+    fn record_interaction_internal(env: &Env, beneficiary_id: &String, merchant_id: &String) {
+        let patterns_key = Symbol::new(env, "interaction_patterns");
+        let mut patterns: Map<String, Map<String, u32>> = env.storage().instance()
+            .get(&patterns_key)
+            .unwrap_or(Map::new(env));
+        let mut beneficiary_patterns: Map<String, u32> = patterns
+            .get(beneficiary_id.clone())
+            .unwrap_or(Map::new(env));
+        let current_count: u32 = beneficiary_patterns
+            .get(merchant_id.clone())
+            .unwrap_or(0);
+        beneficiary_patterns.set(merchant_id.clone(), current_count + 1);
+        patterns.set(beneficiary_id.clone(), beneficiary_patterns);
+        env.storage().instance().set(&patterns_key, &patterns);
+    }
+
     /// Check for suspicious merchant interaction patterns (bounded scan for performance)
     fn is_suspicious_pattern(env: &Env, beneficiary_id: &String, merchant_id: &String) -> bool {
         // Check if beneficiary always transacts with same merchant
@@ -569,15 +627,15 @@ impl AntiFraud {
         }
     }
 
-    /// Create fraud alert
+    /// Create fraud alert (severity is derived from confidence_score)
     fn create_fraud_alert(
         env: &Env,
         pattern_type: &str,
-        severity: &str,
         description: &str,
         entities: Vec<String>,
         confidence_score: u32,
     ) {
+        let severity = severity_from_score(confidence_score);
         // Use first entity for alert ID, or pattern_type if no entities
         let entity_id = entities.get(0).unwrap_or(String::from_str(env, "unknown"));
         let alert_id = generate_fraud_alert_id(env, &entity_id, pattern_type);
@@ -612,16 +670,39 @@ impl AntiFraud {
         profiles.get(entity_id)
     }
 
-    /// Get fraud alerts
-    pub fn get_fraud_alerts(env: Env) -> Vec<FraudPattern> {
+    /// Get fraud alerts, scoped to an optional domain prefix.
+    ///
+    /// Requires `ROLE_AUDITOR | ROLE_ADMIN`. If `domain` is non-empty, only returns
+    /// alerts where at least one entry in `entities_involved` starts with the domain prefix.
+    /// An empty `domain` returns all alerts (admin convenience).
+    pub fn get_fraud_alerts(env: Env, caller: Address, domain: String) -> Vec<FraudPattern> {
+        caller.require_auth();
+        crate::rbac::require_any_role(&env, &caller, crate::rbac::ROLE_AUDITOR | crate::rbac::ROLE_ADMIN);
+
         let alerts_key = Symbol::new(&env, "fraud_alerts");
         let alerts: Map<String, FraudPattern> = env.storage().instance()
             .get(&alerts_key)
             .unwrap_or(Map::new(&env));
-        
+
+        let domain_str = domain.to_string();
+        let filter_by_domain = !domain_str.is_empty();
+
         let mut result = Vec::new(&env);
         for (_, alert) in alerts.iter() {
-            result.push_back(alert);
+            if filter_by_domain {
+                let mut matched = false;
+                for entity in alert.entities_involved.iter() {
+                    if entity.to_string().starts_with(domain_str.as_str()) {
+                        matched = true;
+                        break;
+                    }
+                }
+                if matched {
+                    result.push_back(alert);
+                }
+            } else {
+                result.push_back(alert);
+            }
         }
         result
     }
@@ -636,20 +717,29 @@ impl AntiFraud {
     ) {
         reviewer.require_auth();
         crate::rbac::require_any_role(&env, &reviewer, crate::rbac::ROLE_AUDITOR | crate::rbac::ROLE_ADMIN);
-        crate::rbac::require_any_role(&env, &reviewer, crate::rbac::ROLE_AUDITOR | crate::rbac::ROLE_ADMIN);
-        
+
         let suspicious_key = Symbol::new(&env, "suspicious_transactions");
         let mut suspicious: Map<String, SuspiciousTransaction> = env.storage().instance()
             .get(&suspicious_key)
             .unwrap_or(Map::new(&env));
-        
+
         if let Some(mut transaction) = suspicious.get(transaction_id.clone()) {
-            transaction.status = status;
-            transaction.reviewer = Some(reviewer);
+            // High-severity transactions require ROLE_ADMIN to review
+            if transaction.risk_score >= 70 {
+                crate::rbac::require_role(&env, &reviewer, crate::rbac::ROLE_ADMIN);
+            }
+            transaction.status = status.clone();
+            transaction.reviewer = Some(reviewer.clone());
             transaction.review_notes = notes;
-            suspicious.set(transaction_id, transaction);
+            suspicious.set(transaction_id.clone(), transaction);
             env.storage().instance().set(&suspicious_key, &suspicious);
         }
+
+        // Emit audit trail event
+        env.events().publish(
+            (Symbol::new(&env, "review_audit"), reviewer.clone()),
+            (transaction_id.clone(), status.clone(), env.ledger().timestamp()),
+        );
     }
 
     /// Get high-risk entities (bounded scan for performance)
