@@ -46,6 +46,19 @@ export class AidClient {
   }
 
   /**
+   * Base fee (stroops) used for transactions. Configurable via `config.baseFee`
+   * to handle congestion; defaults to '100'.
+   */
+  private getBaseFee(): string {
+    const fee = (this.config as any).baseFee;
+    if (fee === undefined || fee === null || fee === '') return '100';
+    if (typeof fee !== 'string' || !/^\d+$/.test(fee) || Number(fee) <= 0) {
+      throw new Error('Invalid baseFee: expected a positive integer string in stroops');
+    }
+    return fee;
+  }
+
+  /**
    * Deploy emergency fund for disaster response
    */
   async deployEmergencyFund(
@@ -65,7 +78,7 @@ export class AidClient {
     const adminAccount = await withRetry<any>(() => this.server.getAccount(adminKeypair.publicKey()));
 
     const tx = new TransactionBuilder(adminAccount, {
-      fee: '100',
+      fee: this.getBaseFee(),
       networkPassphrase: this.getNetworkPassphrase(),
     })
       .addOperation(
@@ -116,7 +129,7 @@ export class AidClient {
     const requesterAccount = await withRetry<any>(() => this.server.getAccount(requesterKeypair.publicKey()));
 
     const tx = new TransactionBuilder(requesterAccount, {
-      fee: '100',
+      fee: this.getBaseFee(),
       networkPassphrase: this.getNetworkPassphrase(),
     })
       .addOperation(
@@ -185,7 +198,7 @@ export class AidClient {
     );
 
     const tx = new TransactionBuilder(requesterAccount, {
-      fee: '100',
+      fee: this.getBaseFee(),
       networkPassphrase: this.getNetworkPassphrase(),
     })
       .addOperation(
@@ -206,8 +219,30 @@ export class AidClient {
     const result = await this.server.sendTransaction(tx);
 
     if (result.status === 'SUCCESS') {
-      const ids = scValToNative(result.resultMetaXdr) as string[];
-      return ids ?? [];
+      // Prefer contract return value when available; fall back to meta XDR for
+      // older client/server shapes. Validate to avoid silent misinterpretation.
+      let parsed: unknown = undefined;
+      const retval = (result as any)?.result?.retval ?? (result as any)?.returnValue;
+      if (retval !== undefined && retval !== null) {
+        parsed = scValToNative(retval);
+      } else if ((result as any)?.resultMetaXdr) {
+        try {
+          parsed = scValToNative((result as any).resultMetaXdr);
+        } catch {
+          parsed = undefined;
+        }
+      }
+
+      if (Array.isArray(parsed)) {
+        return parsed.map((id) => String(id));
+      }
+      if (parsed === undefined || parsed === null) {
+        throw new Error(
+          'Batch disbursement succeeded but no contract return value could be parsed. ' +
+          'Ensure the RPC response includes a return value (result.retval) for this contract version.'
+        );
+      }
+      throw new Error(`Batch disbursement returned unexpected result shape: ${typeof parsed}`);
     } else {
       throw new Error(`Batch disbursement failed: ${result.status}`);
     }
@@ -308,7 +343,7 @@ export class AidClient {
     const adminAccount = await withRetry<any>(() => this.server.getAccount(adminKeypair.publicKey()));
 
     const tx = new TransactionBuilder(adminAccount, {
-      fee: '100',
+      fee: this.getBaseFee(),
       networkPassphrase: this.getNetworkPassphrase(),
     })
       .addOperation(this.contract.call("cleanup_expired_funds"))
@@ -503,7 +538,7 @@ export class AidClient {
   ): Promise<OfflineEnvelope> {
     const sourceAccount = await this.server.getAccount(sourcePublicKey);
     const tx = new TransactionBuilder(sourceAccount, {
-      fee: '100',
+      fee: this.getBaseFee(),
       networkPassphrase: this.getNetworkPassphrase(),
     })
       .addOperation(
@@ -542,7 +577,7 @@ export class AidClient {
   ): Promise<OfflineEnvelope> {
     const sourceAccount = await this.server.getAccount(sourcePublicKey);
     const tx = new TransactionBuilder(sourceAccount, {
-      fee: '100',
+      fee: this.getBaseFee(),
       networkPassphrase: this.getNetworkPassphrase(),
     })
       .addOperation(

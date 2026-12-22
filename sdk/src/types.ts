@@ -346,6 +346,8 @@ export interface NetworkConfig {
   horizonUrl: string;
   /** Default TTL in milliseconds for cached read results. Defaults to 30 000. */
   cacheTtlMs?: number;
+  /** Base fee (stroops) for transactions. Defaults to "100"; raise during congestion. */
+  baseFee?: string;
   contractIds: {
     platform: string;
     aidRegistry: string;
