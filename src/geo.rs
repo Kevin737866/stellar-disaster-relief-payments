@@ -1,4 +1,4 @@
-use soroban_sdk::{Env, String, Vec, f64};
+use soroban_sdk::{Env, String, f64};
 
 /// Standardized geographic data representation and conversion utilities.
 /// 
@@ -97,16 +97,26 @@ impl GeoPoint {
     /// out-of-bounds coordinates.
     pub fn from_string(env: &Env, s: &String) -> Result<Self, String> {
         let str_val = s.to_string();
-        let parts: Vec<&str> = str_val.split(',').collect();
-        if parts.len() != 2 {
+        // Split without allocating a Vec: exactly two comma-separated fields
+        // are accepted, anything else is a format error.
+        let mut fields = str_val.split(',');
+        let lat_str = match fields.next() {
+            Some(v) => v,
+            None => return Err(String::from_str(env, "Invalid coordinate format, expected 'lat,lng'")),
+        };
+        let lng_str = match fields.next() {
+            Some(v) => v,
+            None => return Err(String::from_str(env, "Invalid coordinate format, expected 'lat,lng'")),
+        };
+        if fields.next().is_some() {
             return Err(String::from_str(env, "Invalid coordinate format, expected 'lat,lng'"));
         }
-        let lat = parts[0].trim().parse::<f64>()
+        let lat = lat_str.trim().parse::<f64>()
             .map_err(|_| String::from_str(env, "Invalid latitude"))?;
         if !lat.is_finite() {
             return Err(String::from_str(env, "Invalid latitude"));
         }
-        let lng = parts[1].trim().parse::<f64>()
+        let lng = lng_str.trim().parse::<f64>()
             .map_err(|_| String::from_str(env, "Invalid longitude"))?;
         if !lng.is_finite() {
             return Err(String::from_str(env, "Invalid longitude"));
@@ -139,13 +149,13 @@ impl GeoPoint {
     ///
     /// A zero radius matches only points at zero distance. Negative and
     /// non-finite radii return a validation error.
+    ///
+    /// The boundary is **inclusive**: a point at exactly `radius_km` from
+    /// `center` is considered inside (the comparison uses `<=`). This matches
+    /// the containment semantics of [`GeofenceZone::contains`].
     pub fn is_within_radius(&self, center: &GeoPoint, radius_km: f64) -> Result<bool, String> {
         let radius_km = validate_radius_km(radius_km)?;
         Ok(self.distance_to(center) <= radius_km)
-    /// The boundary is **inclusive**: a point at exactly `radius_km` from
-    /// `center` is considered inside (the comparison uses `<=`).
-    pub fn is_within_radius(&self, center: &GeoPoint, radius_km: f64) -> bool {
-        self.distance_to(center) <= radius_km
     }
 
     /// Calculate bounding box for a radius (returns min_lat, max_lat, min_lng, max_lng).
@@ -595,7 +605,7 @@ mod tests {
         // Also verify with is_within_radius helper for consistency.
         let radius_km = zone.radius_km();
         assert!(
-            just_inside.is_within_radius(&center, radius_km),
+            just_inside.is_within_radius(&center, radius_km).unwrap(),
             "is_within_radius must agree with GeofenceZone::contains"
         );
     }
@@ -624,7 +634,7 @@ mod tests {
         // Also verify with is_within_radius helper for consistency.
         let radius_km = zone.radius_km();
         assert!(
-            !just_outside.is_within_radius(&center, radius_km),
+            !just_outside.is_within_radius(&center, radius_km).unwrap(),
             "is_within_radius must agree with GeofenceZone::contains"
         );
     }
@@ -706,7 +716,7 @@ mod tests {
         let inside = GeoPoint::new(18.595, -72.307).unwrap();
         assert_eq!(
             zone.contains(&inside),
-            inside.is_within_radius(&center, radius_km),
+            inside.is_within_radius(&center, radius_km).unwrap(),
             "contains and is_within_radius must agree for inside point"
         );
 
@@ -714,14 +724,14 @@ mod tests {
         let outside = GeoPoint::new(19.0, -72.0).unwrap();
         assert_eq!(
             zone.contains(&outside),
-            outside.is_within_radius(&center, radius_km),
+            outside.is_within_radius(&center, radius_km).unwrap(),
             "contains and is_within_radius must agree for outside point"
         );
 
         // Center point
         assert_eq!(
             zone.contains(&center),
-            center.is_within_radius(&center, radius_km),
+            center.is_within_radius(&center, radius_km).unwrap(),
             "contains and is_within_radius must agree for center point"
         );
     }
@@ -785,6 +795,8 @@ mod tests {
             zone.contains(&on_boundary),
             "point at exact radius should be included at non-equatorial latitude"
         );
+    }
+
     // ── Non-finite coordinate rejection ───────────────────────────────────
 
     #[test]
