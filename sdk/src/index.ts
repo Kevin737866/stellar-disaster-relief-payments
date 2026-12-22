@@ -133,8 +133,28 @@ export const MAINNET_CONFIG = {
   }
 };
 
+const PLACEHOLDER_CONTRACT_ID_PATTERN = /PLACEHOLDER|CONTRACT_ID_HERE/i;
+
+export const assertConfiguredContractIds = (config: any): void => {
+  const ids = config?.contractIds;
+  if (!ids || typeof ids !== 'object') {
+    throw new Error(
+      'Invalid SDK config: "contractIds" is required. Provide deployed contract IDs for all SDK contracts.'
+    );
+  }
+
+  for (const [name, value] of Object.entries(ids)) {
+    if (typeof value !== 'string' || value.trim() === '' || PLACEHOLDER_CONTRACT_ID_PATTERN.test(value)) {
+      throw new Error(
+        `Invalid SDK contract ID for "${name}": "${String(value)}". Replace placeholder contract IDs with deployed contract addresses before initializing the SDK.`
+      );
+    }
+  }
+};
+
 // Export utility functions
 export const createDisasterReliefSDK = (config: any) => {
+  assertConfiguredContractIds(config);
   if (config.logging) {
     logger.configure(config.logging);
   }
