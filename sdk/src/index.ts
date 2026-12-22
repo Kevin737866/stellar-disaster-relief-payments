@@ -54,9 +54,14 @@ export { DonorTransparencyClient } from './donorTransparency';
 export type { TaxDeductionPolicy, TaxReceipt } from './donorTransparency';
 export type { ProofOfImpact, TrustedVerifier, ProofVerificationResult, TransparencyEntry } from './donorTransparency';
 export { VALID_TRANSACTION_TYPES } from './donorTransparency';
-export { FundExpiryNotificationsClient } from './fundExpiryNotifications';
+export {
+  FundExpiryNotificationsClient,
+  ContractFundExpiryDataProvider,
+} from './fundExpiryNotifications';
 export type {
   FundExpiryNotificationIdSource,
+  FundExpiryDataProvider,
+  FundExpiryRecord,
   RegisterFundExpiryNotificationResult,
 } from './fundExpiryNotifications';
 export { DuplicatePreventionClient } from './duplicatePrevention';

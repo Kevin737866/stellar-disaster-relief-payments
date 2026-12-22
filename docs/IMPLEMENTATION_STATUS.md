@@ -48,7 +48,7 @@ pull request that changes a feature's status.
 | Offline | Offline signing and envelopes | Implemented | `offlineSigner.ts`; production guarantees are tracked by the offline documentation work. |
 | Offline | Recovery codes and USSD helpers | Partial | Helpers exist, but production rate limiting and SMS gateway integration are deployment concerns. |
 | `emergencyFunds` | Placeholder aggregate structures | Stub / Placeholder | Three methods return placeholder structures with a `// For now` comment (lines ~519, ~568, ~740). |
-| `fundExpiryNotifications` | Pending notifications | Stub / Placeholder | Returns an empty array with a placeholder comment (line ~129). |
+| `fundExpiryNotifications` | Pending notifications | Implemented | `checkExpiringFunds` loads each requested fund from the contract's `get_fund` view (or an injected `FundExpiryDataProvider`) and returns funds expiring within the threshold that are active, have an available balance and were not already notified in the current window; missing, expired and non-expiring funds are skipped, provider errors are thrown (#300). |
 | `merchantApp` | Local storage and offline signature | Partial | Simplified implementations; suitable for demos, not a hardened wallet. |
 | `networkConfig` | Contract IDs | Partial | Defaults use `CONTRACT_ID_HERE` placeholders until a deployment populates them. |
 
