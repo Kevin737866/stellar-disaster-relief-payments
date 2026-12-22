@@ -969,7 +969,14 @@ impl MerchantNetwork {
         merchants.get(merchant_id)
     }
     
-    /// Find merchants by location (geographic search) - optimized with spatial grid index
+    /// Find merchants by location (geographic search) - optimized with spatial grid index.
+    ///
+    /// Performance characteristics:
+    /// - Uses a coarse lat/lon grid index to avoid scanning all merchants.
+    /// - Still scans candidate merchants in matching grid cells and applies exact distance checks.
+    /// - Results are capped at `MAX_MERCHANT_RESULTS` to bound work/response size.
+    /// - Scalability limit: very dense grids or large radii can still touch many candidates;
+    ///   for large networks prefer tighter radii and/or off-chain indexed search.
     pub fn find_merchants_by_location(
         env: Env,
         latitude: f64,
@@ -1033,7 +1040,13 @@ impl MerchantNetwork {
         nearby_merchants
     }
     
-    /// Find merchants by category (optimized with secondary index)
+    /// Find merchants by category (optimized with secondary index).
+    ///
+    /// Performance characteristics:
+    /// - Uses a category secondary index (no full merchant-map scan).
+    /// - Results are capped at `MAX_MERCHANT_RESULTS` to bound work/response size.
+    /// - Scalability limit: very large categories still require iterating category members;
+    ///   for large networks use paginated/off-chain indexing.
     pub fn find_merchants_by_category(
         env: Env,
         category: u32,

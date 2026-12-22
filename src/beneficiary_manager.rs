@@ -354,44 +354,23 @@ impl BeneficiaryManager {
         secrets
     }
 
-    /// Draw a fresh random salt for a recovery code.
+    /// Deterministic recovery-code hash derivation.
     ///
-    /// Uses the same entropy pool as every other on-chain identifier in this
-    /// crate: the monotonic ledger sequence plus a per-contract nonce that
-    /// increments on every call (`crate::unique_id`). Two codes minted for the
-    /// same beneficiary and index therefore never share a salt.
-    fn generate_recovery_salt(env: &Env) -> String {
-        generate_unique_id(env, "rcv_salt", None)
-    }
-
-    /// Salted recovery-code hash: `SHA-256(salt || beneficiary_id || index)`.
-    ///
-    /// Exposed as a contract entry point so operators and tests can verify the
-    /// derivation (e.g. that different salts or beneficiary ids yield
-    /// different hashes) without touching contract storage (#124).
-    pub fn recovery_code_hash(env: Env, salt: String, beneficiary_id: String, index: u32) -> BytesN<32> {
-        Self::derive_recovery_code_hash(&env, &salt, &beneficiary_id, index)
-    }
-
-    /// Byte-exact derivation of the recovery-code hash.
-    ///
-    /// The preimage is the raw concatenation `salt || '|' || beneficiary_id
-    /// || '|' || index` (the `'|'` separators keep adjacent fields from
-    /// bleeding into each other) hashed with the host SHA-256.
-    fn derive_recovery_code_hash(env: &Env, salt: &String, beneficiary_id: &String, index: u32) -> BytesN<32> {
-        let mut data = Bytes::new(env);
-        for byte in salt.to_string().as_bytes() {
-            data.push_back(*byte);
-        }
-        data.push_back(b'|');
-        for byte in beneficiary_id.to_string().as_bytes() {
-            data.push_back(*byte);
-        }
-        data.push_back(b'|');
-        for byte in index.to_string().as_bytes() {
-            data.push_back(*byte);
-        }
-        env.crypto().sha256(&data)
+    /// Canonical input: "recovery:{beneficiary_id}:{index}" (UTF-8 bytes).
+    /// The SDK must use the same derivation so generated codes match on-chain restoration.
+    fn hash_recovery_code(env: &Env, beneficiary_id: &String, index: i32) -> BytesN<32> {
+        let mut data = soroban_sdk::Bytes::new(env);
+        data.append(&soroban_sdk::Bytes::from_slice(env, b"recovery:"));
+        data.append(&beneficiary_id.to_bytes());
+        data.append(&soroban_sdk::Bytes::from_slice(env, b":"));
+        let idx = match index {
+            1 => String::from_str(env, "1"),
+            2 => String::from_str(env, "2"),
+            _ => String::from_str(env, "0"),
+        };
+        data.append(&idx.to_bytes());
+        let digest = env.crypto().sha256(&data);
+        BytesN::from_array(env, &digest.to_array())
     }
 
     /// Hash a verification factor for identity linkage
