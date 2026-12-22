@@ -1,1 +1,27 @@
-node_modules
+# Dependencies and tool caches
+node_modules/
+.npm/
+.cargo/
+
+# Build output
+dist/
+coverage/
+target/
+
+# Local stray artifacts
+pr.txt
+/stellar-disaster-relief-payments/
+
+# Test snapshots
+*.testsnapshot
+testsnapshot*
+__snapshots__/
+*.snap
+
+# Environment and OS files
+.env
+.env.*
+.DS_Store
+
+# Logs
+*.log

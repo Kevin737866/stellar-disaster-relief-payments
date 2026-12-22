@@ -56,8 +56,22 @@ expire, and which abuse-resistance controls are **not** yet implemented.
 ### Recovery and temporary credentials
 
 - Recovery codes are created in sets of three with 30, 60, and 90-day expiry.
-- A recovery code is single-use: `restore_access` marks it used and persists the
-  updated list before changing the beneficiary wallet.
+- Each code hash is `SHA-256(salt || beneficiary_id || index)` where `salt` is
+  a fresh random value per code drawn from the on-chain identifier entropy
+  pool (ledger sequence + per-contract nonce). The hash can no longer be
+  recomputed from public, predictable inputs such as the beneficiary id and
+  index alone.
+- `register_beneficiary` returns the three raw secrets (the per-code salts) to
+  the registering NGO. Deliver them to the beneficiary over a trusted
+  off-band channel (paper card or SMS) and keep them off-chain.
+- A recovery code is single-use: `restore_access` re-derives the hash from the
+  presented secret plus the stored `beneficiary_id`/`index`, accepts the first
+  unused unexpired match, and persists the updated list (including the used
+  flag) before changing the beneficiary wallet.
+- The `RecoveryCode` record keeps the salt and index on-chain as delivery and
+  audit handles. Because a ledger observer with read access can see the salt,
+  the on-chain record must not be treated as a secret store; production
+  deployments should mint codes off-chain and persist hashes only.
 - Temporary credentials are created with a caller-supplied `expires_at`.
   **No function currently checks that timestamp**, so do not treat a temporary
   credential as automatically revoked.
@@ -145,6 +159,37 @@ deployment runbook and communicate it to merchants before distribution.
 
 ## Abuse resistance: what exists and what does not
 
+### Location updates and geofence precision
+
+These controls live in `src/beneficiary_manager.rs` and `src/geo.rs`.
+
+- **Location-change rate limit.** A beneficiary may change their stored
+  location at most once per minimum interval (default 24h ledger seconds).
+  Administrators tighten or relax the window with
+  `set_location_rate_limit`; values are clamped to at least one ledger
+  second, so the limit cannot be silently disabled.
+- **Corroboration policy gate.** With
+  `set_location_corroboration_required(true)`, a location change must carry a
+  corroborator address that signs the transaction and holds `ROLE_NGO`.
+  Uncorroborated self-service changes panic in that mode; the default policy
+  keeps displacement tracking self-service.
+- **Observable event log.** Every accepted location change publishes
+  `("beneficiary", "location_updated")` with the beneficiary id, previous
+  location, new location, and whether the change was corroborated, so
+  repeated or suspicious displacement claims are auditable after the fact.
+- **Geofence distance precision.** Geofence safety checks use the shared f64
+  Haversine implementation (`GeoPoint::distance_to`, WGS84 mean radius
+  6371 km) rather than a coarse integer approximation. Residual error is
+  dominated by the spherical-Earth model (well under 0.5% of the computed
+  distance) with metre-level practical accuracy at camp-scale radii.
+- **Boundary semantics.** Zone containment is inclusive: a point at exactly
+  the configured radius is inside. `GeofenceZone::contains`,
+  `GeoPoint::is_within_radius`, and the contract's `check_geofence` /
+  `geofence_point_within` helpers all classify boundary points the same way.
+- **Legacy scaled coordinates.** Callers still holding 1e6 microdegree
+  integers convert through `GeoPoint::from_scaled_i64`; microdegree rounding
+  is about 0.1 m, so containment results match the degree-based path.
+
 ### Present
 
 - Multi-signature approval for fund release and batch disbursement.
@@ -158,13 +203,18 @@ deployment runbook and communicate it to merchants before distribution.
 
 ### Known gaps (do not rely on these as security controls)
 
-- **Recovery codes are deterministic and the client/contract formats do not
-  match.** The contract hashes `beneficiary_id + index`; the SDK generates a
-  SHA-256 of `beneficiary_id_index_timestamp` and returns a hex string. A code
-  shown by the SDK therefore cannot be used directly with the current
-  `restore_access` argument type. Anyone who knows a beneficiary ID and the
-  algorithm can also derive the contract-side hash. This is a demo-grade
-  mechanism, not a production recovery system.
+- **Recovery-code salts are stored on-chain next to the hash.** Derivation is
+  now salted (`SHA-256(salt || beneficiary_id || index)`), so codes are no
+  longer predictable from public data, and `register_beneficiary` returns the
+  raw secrets to the NGO for off-band delivery. The remaining assumption is
+  that a ledger observer with read access can reconstruct a code from its
+  stored salt; treat that as acceptable only for demo deployments. Production
+  systems should mint codes off-chain and persist hashes only.
+- **SDK and contract recovery formats still differ.** The SDK's
+  `generateRecoveryCodes` derives its own SHA-256 value and does not feed the
+  contract's salted derivation or its string-typed `restore_access` secret.
+  Use the secrets returned by `register_beneficiary` until the SDK path is
+  aligned (see follow-up work).
 - **Temporary credential expiry is not enforced.** `temporary_credentials`
   records an `expires_at`, but no call site checks it or flips `is_active`.
   Revoke shared-device access explicitly instead of waiting for expiry.
@@ -218,8 +268,10 @@ deployment runbook and communicate it to merchants before distribution.
 | SMS/USSD single-use challenge state | `sdk/src/offlineAuth.ts` |
 | Beneficiary QR generation/validation | `sdk/src/beneficiaryClient.ts` |
 | USSD session state machine | `sdk/src/beneficiaryClient.ts` |
-| Recovery-code generation | `src/beneficiary_manager.rs` |
+| Recovery-code generation (salted) | `src/beneficiary_manager.rs` |
 | Recovery-code restore and expiry | `src/beneficiary_manager.rs` |
+| Location-change rate limit, corroboration policy, event log | `src/beneficiary_manager.rs` |
+| Geofence distance and inclusive containment | `src/geo.rs`, `src/beneficiary_manager.rs` |
 | Merchant QR generation | `src/merchant_network.rs` |
 | Offline payment capture/sync | `src/merchant_network.rs` |
 | USSD code parsing | `src/merchant_network.rs` |
@@ -228,8 +280,10 @@ deployment runbook and communicate it to merchants before distribution.
 
 ## Follow-up work
 
-1. Replace deterministic recovery codes with random, salted codes stored only
-   as hashes, and align the SDK and contract formats.
+1. Move recovery-code minting off-chain: generate salted secrets client-side,
+   persist only their hashes on-chain, and align the SDK's
+   `generateRecoveryCodes`/`restoreAccess` with the contract's salted
+   derivation and string-typed secret argument.
 2. Verify offline payment signatures on-chain, bind the merchant ID into the
    signed payload, and reject records whose signer is not the merchant.
 3. Apply merchant limits, token checks, and spending rules at sync time.

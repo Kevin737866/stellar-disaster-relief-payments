@@ -1,6 +1,9 @@
 #![cfg(test)]
 
-use soroban_sdk::{testutils::Address as _, Address, Env, String, Vec};
+use soroban_sdk::{
+    testutils::{Address as _, Events as _, Ledger as _},
+    Address, Env, String, Vec,
+};
 
 use crate::rbac::{self, ROLE_ADMIN, ROLE_AUDITOR, ROLE_NGO, ROLE_OPERATOR, ROLE_RECIPIENT};
 
@@ -230,10 +233,11 @@ mod beneficiary_tests {
 
     #[test]
     fn test_owner_can_update_location() {
-        let (env, _, ngo) = setup();
+        let (env, admin, ngo) = setup();
         let wallet = Address::generate(&env);
         let contract_id = env.register_contract(None, BeneficiaryManager);
         let client = crate::BeneficiaryManagerClient::new(&env, &contract_id);
+        rbac::assign_role(&env, &admin, &wallet, ROLE_RECIPIENT);
         client.register_beneficiary(
             &ngo,
             &String::from_str(&env, "b5"),
@@ -245,7 +249,14 @@ mod beneficiary_tests {
             &Vec::new(&env),
             &make_factors(&env),
         );
-        client.update_location(&wallet, &String::from_str(&env, "b5"), &String::from_str(&env, "camp_f"));
+        // Default policy (#123): self-service update allowed within the rate
+        // limit, no corroboration required.
+        client.update_location(
+            &wallet,
+            &String::from_str(&env, "b5"),
+            &String::from_str(&env, "camp_f"),
+            &None,
+        );
         let profile = client.get_beneficiary(&String::from_str(&env, "b5")).unwrap();
         assert_eq!(profile.location, String::from_str(&env, "camp_f"));
     }
@@ -253,11 +264,13 @@ mod beneficiary_tests {
     #[test]
     #[should_panic(expected = "Unauthorized: caller is not the beneficiary")]
     fn test_non_owner_cannot_update_location() {
-        let (env, _, ngo) = setup();
+        let (env, admin, ngo) = setup();
         let wallet = Address::generate(&env);
         let impostor = Address::generate(&env);
         let contract_id = env.register_contract(None, BeneficiaryManager);
         let client = crate::BeneficiaryManagerClient::new(&env, &contract_id);
+        rbac::assign_role(&env, &admin, &wallet, ROLE_RECIPIENT);
+        rbac::assign_role(&env, &admin, &impostor, ROLE_RECIPIENT);
         client.register_beneficiary(
             &ngo,
             &String::from_str(&env, "b6"),
@@ -269,7 +282,332 @@ mod beneficiary_tests {
             &Vec::new(&env),
             &make_factors(&env),
         );
-        client.update_location(&impostor, &String::from_str(&env, "b6"), &String::from_str(&env, "camp_h"));
+        client.update_location(
+            &impostor,
+            &String::from_str(&env, "b6"),
+            &String::from_str(&env, "camp_h"),
+            &None,
+        );
+    }
+
+    // ── #123: location-change event log, rate limit, corroboration policy ──
+
+    fn register_with_wallet(
+        env: &Env,
+        client: &crate::BeneficiaryManagerClient,
+        ngo: &Address,
+        beneficiary_id: &str,
+        wallet: &Address,
+    ) -> Vec<String> {
+        client.register_beneficiary(
+            ngo,
+            &String::from_str(env, beneficiary_id),
+            &String::from_str(env, "Family unit"),
+            &String::from_str(env, "d1"),
+            &String::from_str(env, "camp_initial"),
+            wallet,
+            &1,
+            &Vec::new(env),
+            &make_factors(env),
+        )
+    }
+
+    #[test]
+    fn test_update_location_emits_event_and_records_new_location() {
+        let (env, admin, ngo) = setup();
+        let wallet = Address::generate(&env);
+        rbac::assign_role(&env, &admin, &wallet, ROLE_RECIPIENT);
+        let contract_id = env.register_contract(None, BeneficiaryManager);
+        let client = crate::BeneficiaryManagerClient::new(&env, &contract_id);
+        register_with_wallet(&env, &client, &ngo, "b_event", &wallet);
+
+        let events_before = env.events().all().len();
+
+        client.update_location(
+            &wallet,
+            &String::from_str(&env, "b_event"),
+            &String::from_str(&env, "camp_new"),
+            &None,
+        );
+
+        // The change is observable: exactly one new event was published and
+        // the stored profile carries the new location.
+        assert_eq!(env.events().all().len(), events_before + 1);
+
+        let profile = client.get_beneficiary(&String::from_str(&env, "b_event")).unwrap();
+        assert_eq!(profile.location, String::from_str(&env, "camp_new"));
+    }
+
+    #[test]
+    #[should_panic(expected = "Location update rate limit exceeded")]
+    fn test_update_location_is_rate_limited_within_the_interval() {
+        let (env, admin, ngo) = setup();
+        let wallet = Address::generate(&env);
+        rbac::assign_role(&env, &admin, &wallet, ROLE_RECIPIENT);
+        let contract_id = env.register_contract(None, BeneficiaryManager);
+        let client = crate::BeneficiaryManagerClient::new(&env, &contract_id);
+        register_with_wallet(&env, &client, &ngo, "b_rate", &wallet);
+
+        client.update_location(
+            &wallet,
+            &String::from_str(&env, "b_rate"),
+            &String::from_str(&env, "camp_second"),
+            &None,
+        );
+        // Same ledger timestamp: still inside the default 24h window.
+        client.update_location(
+            &wallet,
+            &String::from_str(&env, "b_rate"),
+            &String::from_str(&env, "camp_third"),
+            &None,
+        );
+    }
+
+    #[test]
+    fn test_update_location_allowed_again_after_rate_limit_window() {
+        let (env, admin, ngo) = setup();
+        let wallet = Address::generate(&env);
+        rbac::assign_role(&env, &admin, &wallet, ROLE_RECIPIENT);
+        let contract_id = env.register_contract(None, BeneficiaryManager);
+        let client = crate::BeneficiaryManagerClient::new(&env, &contract_id);
+        register_with_wallet(&env, &client, &ngo, "b_rate_ok", &wallet);
+
+        client.update_location(
+            &wallet,
+            &String::from_str(&env, "b_rate_ok"),
+            &String::from_str(&env, "camp_second"),
+            &None,
+        );
+
+        let min_interval = client.get_location_policy().1;
+        env.ledger().with_mut(|l| {
+            l.timestamp += min_interval + 1;
+        });
+
+        client.update_location(
+            &wallet,
+            &String::from_str(&env, "b_rate_ok"),
+            &String::from_str(&env, "camp_third"),
+            &None,
+        );
+        let profile = client.get_beneficiary(&String::from_str(&env, "b_rate_ok")).unwrap();
+        assert_eq!(profile.location, String::from_str(&env, "camp_third"));
+    }
+
+    #[test]
+    #[should_panic(expected = "Location update requires NGO corroboration")]
+    fn test_policy_enabled_location_update_requires_corroboration() {
+        let (env, admin, ngo) = setup();
+        let wallet = Address::generate(&env);
+        rbac::assign_role(&env, &admin, &wallet, ROLE_RECIPIENT);
+        let contract_id = env.register_contract(None, BeneficiaryManager);
+        let client = crate::BeneficiaryManagerClient::new(&env, &contract_id);
+        register_with_wallet(&env, &client, &ngo, "b_policy", &wallet);
+
+        // Enable the corroboration policy, then attempt an uncorroborated
+        // self-service change.
+        client.set_location_corroboration_required(&admin, &true);
+        let (required, _) = client.get_location_policy();
+        assert!(required);
+
+        client.update_location(
+            &wallet,
+            &String::from_str(&env, "b_policy"),
+            &String::from_str(&env, "camp_uncorroborated"),
+            &None,
+        );
+    }
+
+    #[test]
+    fn test_policy_enabled_location_update_accepts_ngo_corroborated_change() {
+        let (env, admin, ngo) = setup();
+        let wallet = Address::generate(&env);
+        rbac::assign_role(&env, &admin, &wallet, ROLE_RECIPIENT);
+        let contract_id = env.register_contract(None, BeneficiaryManager);
+        let client = crate::BeneficiaryManagerClient::new(&env, &contract_id);
+        register_with_wallet(&env, &client, &ngo, "b_corroborated", &wallet);
+
+        client.set_location_corroboration_required(&admin, &true);
+
+        client.update_location(
+            &wallet,
+            &String::from_str(&env, "b_corroborated"),
+            &String::from_str(&env, "camp_corroborated"),
+            &Some(ngo.clone()),
+        );
+
+        let profile = client.get_beneficiary(&String::from_str(&env, "b_corroborated")).unwrap();
+        assert_eq!(profile.location, String::from_str(&env, "camp_corroborated"));
+    }
+
+    #[test]
+    #[should_panic(expected = "Unauthorized: missing required role")]
+    fn test_policy_enabled_location_update_rejects_non_ngo_corroborator() {
+        let (env, admin, ngo) = setup();
+        let wallet = Address::generate(&env);
+        rbac::assign_role(&env, &admin, &wallet, ROLE_RECIPIENT);
+        let contract_id = env.register_contract(None, BeneficiaryManager);
+        let client = crate::BeneficiaryManagerClient::new(&env, &contract_id);
+        register_with_wallet(&env, &client, &ngo, "b_bad_corr", &wallet);
+
+        client.set_location_corroboration_required(&admin, &true);
+
+        // Admin holds ROLE_ADMIN but not ROLE_NGO, so it cannot corroborate.
+        client.update_location(
+            &wallet,
+            &String::from_str(&env, "b_bad_corr"),
+            &String::from_str(&env, "camp_bad_corr"),
+            &Some(admin.clone()),
+        );
+    }
+
+    // ── #124: salted recovery-code derivation ──────────────────────────────
+
+    #[test]
+    fn test_register_returns_three_distinct_salted_recovery_codes() {
+        let (env, admin, ngo) = setup();
+        let wallet = Address::generate(&env);
+        let contract_id = env.register_contract(None, BeneficiaryManager);
+        let client = crate::BeneficiaryManagerClient::new(&env, &contract_id);
+
+        let codes_a = register_with_wallet(&env, &client, &ngo, "b_codes_a", &wallet);
+        let codes_b = register_with_wallet(&env, &client, &ngo, "b_codes_b", &wallet);
+
+        assert_eq!(codes_a.len(), 3);
+        assert_ne!(codes_a.get(0).unwrap(), codes_a.get(1).unwrap());
+        assert_ne!(codes_a.get(1).unwrap(), codes_a.get(2).unwrap());
+        assert_ne!(codes_a.get(0).unwrap(), codes_a.get(2).unwrap());
+
+        // Codes differ across beneficiaries for the same index.
+        assert_ne!(codes_a.get(0).unwrap(), codes_b.get(0).unwrap());
+        assert_ne!(codes_a.get(2).unwrap(), codes_b.get(2).unwrap());
+    }
+
+    #[test]
+    fn test_recovery_code_derivation_is_salt_dependent() {
+        let (env, _, _) = setup();
+        let contract_id = env.register_contract(None, BeneficiaryManager);
+        let client = crate::BeneficiaryManagerClient::new(&env, &contract_id);
+
+        let beneficiary = String::from_str(&env, "b_derive");
+        let other_beneficiary = String::from_str(&env, "b_derive_other");
+        let salt_a = String::from_str(&env, "rcv_salt_1_1");
+        let salt_b = String::from_str(&env, "rcv_salt_2_1");
+
+        let base = client.recovery_code_hash(&salt_a, &beneficiary, &0u32);
+
+        // Same beneficiary and index, different salt: different hash.
+        let different_salt = client.recovery_code_hash(&salt_b, &beneficiary, &0u32);
+        assert_ne!(base, different_salt);
+
+        // Same salt and index, different beneficiary: different hash.
+        let different_beneficiary = client.recovery_code_hash(&salt_a, &other_beneficiary, &0u32);
+        assert_ne!(base, different_beneficiary);
+
+        // Same salt, beneficiary, and index: deterministic and equal.
+        let repeated = client.recovery_code_hash(&salt_a, &beneficiary, &0u32);
+        assert_eq!(base, repeated);
+
+        // Index still participates in the preimage.
+        let next_index = client.recovery_code_hash(&salt_a, &beneficiary, &1u32);
+        assert_ne!(base, next_index);
+    }
+
+    // ── #122: accurate geofence distance and inclusive boundary ────────────
+
+    #[test]
+    fn test_geofence_distance_matches_haversine_reference() {
+        let (env, _, _) = setup();
+        let contract_id = env.register_contract(None, BeneficiaryManager);
+        let client = crate::BeneficiaryManagerClient::new(&env, &contract_id);
+
+        // Port-au-Prince to Cap-Haïtien is ~130 km; the accurate f64
+        // Haversine path must land inside a tight tolerance.
+        let distance = client.calculate_distance_km(
+            &18.5944,
+            &-72.3074,
+            &19.7589,
+            &-72.2028,
+        );
+        assert!((distance - 130.0).abs() < 5.0);
+
+        // Coincident points are at zero distance.
+        let zero = client.calculate_distance_km(&18.5944, &-72.3074, &18.5944, &-72.3074);
+        assert!(zero.abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_geofence_distance_scaled_path_matches_degree_path() {
+        let (env, _, _) = setup();
+        let contract_id = env.register_contract(None, BeneficiaryManager);
+        let client = crate::BeneficiaryManagerClient::new(&env, &contract_id);
+
+        // Same pair of points expressed as 1e6 microdegrees (legacy format).
+        let degrees = client.calculate_distance_km(
+            &18.5944,
+            &-72.3074,
+            &19.7589,
+            &-72.2028,
+        );
+        let scaled = client.calculate_distance_scaled_km(
+            &18_594_400i64,
+            &-72_307_400i64,
+            &19_758_900i64,
+            &-72_202_800i64,
+        );
+        assert!((degrees - scaled).abs() < 0.05);
+    }
+
+    #[test]
+    fn test_geofence_boundary_is_inclusive_and_edges_are_classified() {
+        let (env, _, _) = setup();
+        let contract_id = env.register_contract(None, BeneficiaryManager);
+        let client = crate::BeneficiaryManagerClient::new(&env, &contract_id);
+
+        // 1 km radius around the origin on the equator; one degree of
+        // longitude there is ~111 km.
+        let center_lat = 0.0f64;
+        let center_lng = 0.0f64;
+        let radius_meters = 1000u32;
+
+        // Exactly on the boundary (distance ~= radius): included.
+        let on_boundary_lng = 1.0f64 / 111.0f64;
+        assert!(client.geofence_point_within(
+            &center_lat,
+            &center_lng,
+            &radius_meters,
+            &0.0f64,
+            &on_boundary_lng,
+        ));
+
+        // Just inside the radius: included.
+        let just_inside_lng = 0.99f64 / 111.0f64;
+        assert!(client.geofence_point_within(
+            &center_lat,
+            &center_lng,
+            &radius_meters,
+            &0.0f64,
+            &just_inside_lng,
+        ));
+
+        // Just outside the radius: excluded.
+        let just_outside_lng = 1.01f64 / 111.0f64;
+        assert!(!client.geofence_point_within(
+            &center_lat,
+            &center_lng,
+            &radius_meters,
+            &0.0f64,
+            &just_outside_lng,
+        ));
+
+        // Invalid probe coordinates fail closed rather than misclassifying.
+        assert!(!client.geofence_point_within(
+            &center_lat,
+            &center_lng,
+            &radius_meters,
+            &91.0f64,
+            &0.0f64,
+        ));
     }
 }
 
