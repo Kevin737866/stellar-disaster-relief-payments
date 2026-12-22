@@ -302,15 +302,45 @@ Returns `true` if verification score ≥ 70%.
 
 #### `restore_access`
 
-Restores account access using a recovery code.
+Restores account access using a recovery secret.
+
+The contract derives recovery codes with a per-code random salt
+(`SHA-256(salt || beneficiary_id || index)`), so restoration takes the
+raw secret string — never a precomputed hash.
 
 ```rust
 pub fn restore_access(
     env: Env,
     beneficiary_id: String,
-    recovery_code: BytesN<32>,
+    recovery_secret: String,
     new_wallet: Address,
 ) -> bool
+```
+
+---
+
+#### `update_location`
+
+Updates a beneficiary's location (displacement tracking). Subject to a
+rate limit and, when the corroboration policy is enabled, to an NGO-held
+corroborator address.
+
+```rust
+pub fn update_location(
+    env: Env,
+    beneficiary: Address,
+    beneficiary_id: String,
+    new_location: String,
+    corroborator: Option<Address>,
+)
+```
+
+Related policy hooks (admin-only setters, plus a public read):
+
+```rust
+pub fn set_location_rate_limit(env: Env, admin: Address, min_interval_secs: u64)
+pub fn set_location_corroboration_required(env: Env, admin: Address, required: bool)
+pub fn get_location_policy(env: Env) -> (bool, u64)
 ```
 
 ---
