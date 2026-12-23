@@ -186,14 +186,28 @@ pub fn revoke_role(env: &Env, caller: &Address, target: &Address, role_mask: u32
     publish_role_event(env, "revoked", caller, target, role_mask);
 }
 
-/// Returns `true` if `address` holds all bits in `role_mask`.
+/// Returns `true` if `address` holds **all** bits in `role_mask` (AND semantics).
+///
+/// `role_mask` may combine multiple roles with `|`; the address must possess
+/// every bit in the mask to return `true`. For "at least one of" semantics use
+/// [`has_any_role`] / [`require_any_role`] instead (#157).
 pub fn has_role(env: &Env, address: &Address, role_mask: u32) -> bool {
     let roles = load_roles(env);
     let bits = roles.get(address.clone()).unwrap_or(0);
     (bits & role_mask) == role_mask
 }
 
-/// Panics with a descriptive message if `address` does not hold `role_mask`.
+/// Returns `true` if `address` holds **at least one** of the roles in `role_mask`
+/// (OR semantics) (#157).
+pub fn has_any_role(env: &Env, address: &Address, role_mask: u32) -> bool {
+    let roles = load_roles(env);
+    let bits = roles.get(address.clone()).unwrap_or(0);
+    (bits & role_mask) != 0
+}
+
+/// Panics with a descriptive message if `address` does not hold **all** bits in
+/// `role_mask` (AND semantics). Use [`require_any_role`] when any single role
+/// suffices (#157).
 pub fn require_role(env: &Env, address: &Address, role_mask: u32) {
     if !has_role(env, address, role_mask) {
         panic!("Unauthorized: missing required role");
