@@ -1251,7 +1251,10 @@ impl BeneficiaryManager {
             None => return false,
         };
         
-        let current_point = GeoPoint::from_scaled_i64(current_lat_scaled, current_lng_scaled);
+        let current_point = match GeoPoint::from_scaled_i64(current_lat_scaled, current_lng_scaled) {
+            Ok(point) => point,
+            Err(_) => return false, // Fail closed on invalid legacy coordinates (#289)
+        };
         
         Self::zone_set_contains_safe(&identity.geofence_zones, &current_point)
     }
@@ -1309,8 +1312,14 @@ impl BeneficiaryManager {
         lat_b_scaled: i64,
         lng_b_scaled: i64,
     ) -> f64 {
-        let point_a = GeoPoint::from_scaled_i64(lat_a_scaled, lng_a_scaled);
-        let point_b = GeoPoint::from_scaled_i64(lat_b_scaled, lng_b_scaled);
+        let point_a = match GeoPoint::from_scaled_i64(lat_a_scaled, lng_a_scaled) {
+            Ok(point) => point,
+            Err(_) => return f64::INFINITY,
+        };
+        let point_b = match GeoPoint::from_scaled_i64(lat_b_scaled, lng_b_scaled) {
+            Ok(point) => point,
+            Err(_) => return f64::INFINITY,
+        };
         point_a.distance_to(&point_b)
     }
 

@@ -2197,11 +2197,11 @@ mod anti_fraud_tests {
             &str(&env, "bot"),
         );
 
-        let high_risk = client.get_high_risk_entities(&25u32);
+        let high_risk = client.get_high_risk_entities(&admin, &25u32);
         assert_eq!(high_risk.len(), 1);
         assert_eq!(high_risk.get(0).unwrap().entity_id, str(&env, "ben_med_risk"));
 
-        let very_high_risk = client.get_high_risk_entities(&50u32);
+        let very_high_risk = client.get_high_risk_entities(&admin, &50u32);
         assert_eq!(very_high_risk.len(), 0);
     }
 
@@ -2660,6 +2660,7 @@ mod performance_tests {
     fn test_anti_fraud_high_risk_entities_bounded() {
         let env = make_env();
         let client = AntiFraudClient::new(&env, &env.register(AntiFraud, ()));
+        let (admin, _, _) = setup_roles(&env, &client);
         
         // Create many risk profiles
         let profiles_key = Symbol::new(&env, "risk_profiles");
@@ -2680,7 +2681,7 @@ mod performance_tests {
         env.storage().instance().set(&profiles_key, &profiles);
         
         // Get high risk entities should only scan MAX_RISK_PROFILE_SCAN (500)
-        let high_risk = client.get_high_risk_entities(&50u32);
+        let high_risk = client.get_high_risk_entities(&admin, &50u32);
         // Should return at most 500 scanned, but only first 100 are high risk
         // Since we scan max 500, we should find all 100 high risk entities
         assert!(high_risk.len() <= 100);
