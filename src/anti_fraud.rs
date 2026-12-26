@@ -808,7 +808,14 @@ impl AntiFraud {
     }
 
     /// Get high-risk entities (bounded scan for performance)
-    pub fn get_high_risk_entities(env: Env, threshold: u32) -> Vec<RiskProfile> {
+    ///
+    /// Restricted to authorized contexts (auditor or admin) to avoid exposing
+    /// sensitive risk data to unprivileged callers (#155). Intended audience:
+    /// auditors and platform admins reviewing risk profiles.
+    pub fn get_high_risk_entities(env: Env, caller: Address, threshold: u32) -> Vec<RiskProfile> {
+        caller.require_auth();
+        crate::rbac::require_any_role(&env, &caller, crate::rbac::ROLE_AUDITOR | crate::rbac::ROLE_ADMIN);
+
         let profiles_key = Symbol::new(&env, "risk_profiles");
         let profiles: Map<String, RiskProfile> = env.storage().instance()
             .get(&profiles_key)

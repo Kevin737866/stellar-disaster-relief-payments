@@ -28,7 +28,6 @@ mod supply_chain_tracker;
 mod anti_fraud;
 pub mod geo;
 pub mod unique_id;
-pub mod rbac;
 
 #[cfg(test)]
 mod test;
@@ -53,6 +52,12 @@ impl DisasterReliefPlatform {
     /// Initialize the disaster relief platform with admin addresses
     /// Initialize the platform and seed its admin/NGO/government/UN roles. One-time and admin-signed.
     pub fn initialize(env: Env, admin: Address, ngo_signer: Address, gov_signer: Address, un_signer: Address) {
+        // Init guard: prevent duplicate seeding / re-initialization (#156).
+        let initialized_key = Symbol::new(&env, "initialized");
+        if env.storage().instance().get::<_, bool>(&initialized_key).unwrap_or(false) {
+            panic_with_error!(env, "Platform is already initialized");
+        }
+        // Seed RBAC roles for the platform signers (admin/ngo/gov/un).
         rbac::initialize(&env, &admin, &ngo_signer, &gov_signer, &un_signer);
         // Store multi-sig signers for emergency fund release
         env.storage().instance().set(&Symbol::new(&env, "admin"), &admin);
@@ -61,7 +66,7 @@ impl DisasterReliefPlatform {
         env.storage().instance().set(&Symbol::new(&env, "un_sig"), &un_signer);
         
         // Initialize contract state
-        env.storage().instance().set(&Symbol::new(&env, "initialized"), &true);
+        env.storage().instance().set(&initialized_key, &true);
     }
 
     /// Get platform configuration

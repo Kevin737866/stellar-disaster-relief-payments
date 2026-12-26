@@ -68,8 +68,34 @@ impl GeoPoint {
     }
 
     /// Create GeoPoint from scaled integer (1e6 = microdegrees)
-    /// Used for migration from legacy i64 storage
-    pub fn from_scaled_i64(lat_scaled: i64, lng_scaled: i64) -> Self {
+    /// Used for migration from legacy i64 storage.
+    ///
+    /// This is the **checked** conversion path: the scaled values are divided
+    /// into degrees and then validated through [`GeoPoint::new`], so out-of-range
+    /// legacy coordinates are surfaced as an error instead of silently
+    /// producing an invalid point (#289).
+    ///
+    /// Compatibility: callers that need the previous unchecked behaviour (and
+    /// accept responsibility for validating the result) can use
+    /// [`GeoPoint::from_scaled_i64_unchecked`].
+    pub fn from_scaled_i64(lat_scaled: i64, lng_scaled: i64) -> Result<Self, String> {
+        let latitude = lat_scaled as f64 / COORD_SCALE_FACTOR as f64;
+        let longitude = lng_scaled as f64 / COORD_SCALE_FACTOR as f64;
+        Self::new(latitude, longitude)
+    }
+
+    /// Checked alias for [`GeoPoint::from_scaled_i64`].
+    pub fn from_scaled_i64_checked(lat_scaled: i64, lng_scaled: i64) -> Result<Self, String> {
+        Self::from_scaled_i64(lat_scaled, lng_scaled)
+    }
+
+    /// Legacy unchecked conversion from scaled integer (1e6 = microdegrees).
+    ///
+    /// Divides the scaled integers into degrees without applying range
+    /// validation. Retained for backward compatibility with migrated callers
+    /// that explicitly handle (or accept) out-of-range values; prefer
+    /// [`GeoPoint::from_scaled_i64`] for new code (#289).
+    pub fn from_scaled_i64_unchecked(lat_scaled: i64, lng_scaled: i64) -> Self {
         GeoPoint {
             latitude: lat_scaled as f64 / COORD_SCALE_FACTOR as f64,
             longitude: lng_scaled as f64 / COORD_SCALE_FACTOR as f64,
@@ -248,13 +274,14 @@ impl GeofenceZone {
     }
 
     /// Create from legacy scaled integer format
-    pub fn from_scaled(env: &Env, zone_name: String, lat_scaled: i64, lng_scaled: i64, radius_meters: u32, is_safe: bool) -> Self {
-        GeofenceZone {
+    pub fn from_scaled(env: &Env, zone_name: String, lat_scaled: i64, lng_scaled: i64, radius_meters: u32, is_safe: bool) -> Result<Self, String> {
+        let center = GeoPoint::from_scaled_i64(lat_scaled, lng_scaled)?;
+        Ok(GeofenceZone {
             zone_name,
-            center: GeoPoint::from_scaled_i64(lat_scaled, lng_scaled),
+            center,
             radius_meters,
             is_safe,
-        }
+        })
     }
 
     /// Convert to legacy scaled integer format
@@ -304,7 +331,7 @@ pub struct GeoMigration;
 
 impl GeoMigration {
     /// Convert legacy i64 (scaled by 1e6) to GeoPoint
-    pub fn from_legacy_i64(lat_scaled: i64, lng_scaled: i64) -> GeoPoint {
+    pub fn from_legacy_i64(lat_scaled: i64, lng_scaled: i64) -> Result<GeoPoint, String> {
         GeoPoint::from_scaled_i64(lat_scaled, lng_scaled)
     }
 
@@ -314,7 +341,7 @@ impl GeoMigration {
     }
 
     /// Convert legacy GeofenceZone to standardized format
-    pub fn migrate_geofence(env: &Env, zone_name: String, lat_scaled: i64, lng_scaled: i64, radius_meters: u32, is_safe: bool) -> GeofenceZone {
+    pub fn migrate_geofence(env: &Env, zone_name: String, lat_scaled: i64, lng_scaled: i64, radius_meters: u32, is_safe: bool) -> Result<GeofenceZone, String> {
         GeofenceZone::from_scaled(env, zone_name, lat_scaled, lng_scaled, radius_meters, is_safe)
     }
 }
@@ -346,7 +373,7 @@ mod tests {
     fn test_scaled_conversion() {
         let point = GeoPoint::new(18.5944, -72.3074).unwrap();
         let (lat_scaled, lng_scaled) = point.to_scaled_i64();
-        let restored = GeoPoint::from_scaled_i64(lat_scaled, lng_scaled);
+        let restored = GeoPoint::from_scaled_i64(lat_scaled, lng_scaled).unwrap();
         assert!((restored.latitude - point.latitude).abs() < 0.000001);
         assert!((restored.longitude - point.longitude).abs() < 0.000001);
     }
