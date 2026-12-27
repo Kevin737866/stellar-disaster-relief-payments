@@ -5,6 +5,8 @@ use soroban_sdk::{Env, String, f64};
 /// Internal representation: f64 degrees (WGS84)
 /// - Latitude: [-90, 90]
 /// - Longitude: [-180, 180]
+/// - A wrapped longitude bound uses min_lng > max_lng and covers both sides
+///   of the antimeridian.
 /// 
 /// Storage formats:
 /// - Contract storage: GeoPoint (f64 lat, f64 lng)
@@ -204,16 +206,27 @@ impl GeoPoint {
     }
 }
 
-/// Geographic bounding box for spatial queries
+/// Geographic bounding box for spatial queries.
+///
+/// Longitude bounds are inclusive. Ordinary intervals have `min_lng <= max_lng`;
+/// wrapped intervals have `min_lng > max_lng` and include longitudes greater
+/// than or equal to `min_lng` or less than or equal to `max_lng`. This lets
+/// callers represent a search crossing the antimeridian without splitting it.
 #[derive(Clone, Copy, Debug)]
 pub struct GeoBounds {
+    /// Inclusive southern latitude bound.
     pub min_lat: f64,
+    /// Inclusive northern latitude bound.
     pub max_lat: f64,
+    /// Inclusive western longitude bound, or the positive-side edge if wrapped.
     pub min_lng: f64,
+    /// Inclusive eastern longitude bound, or the negative-side edge if wrapped.
     pub max_lng: f64,
 }
 
 impl GeoBounds {
+    /// Construct bounds. Set `min_lng > max_lng` to represent an interval that
+    /// wraps across the antimeridian.
     pub fn new(min_lat: f64, max_lat: f64, min_lng: f64, max_lng: f64) -> Self {
         GeoBounds { min_lat, max_lat, min_lng, max_lng }
     }
@@ -229,14 +242,36 @@ impl GeoBounds {
 
     /// Check if a point is within bounds
     pub fn contains(&self, point: &GeoPoint) -> bool {
+        let longitude_in_bounds = if self.min_lng <= self.max_lng {
+            point.longitude >= self.min_lng && point.longitude <= self.max_lng
+        } else {
+            point.longitude >= self.min_lng || point.longitude <= self.max_lng
+        };
+
         point.latitude >= self.min_lat && point.latitude <= self.max_lat
-            && point.longitude >= self.min_lng && point.longitude <= self.max_lng
+            && longitude_in_bounds
     }
 
     /// Check if bounds intersect with another bounds
     pub fn intersects(&self, other: &GeoBounds) -> bool {
-        self.min_lat <= other.max_lat && self.max_lat >= other.min_lat
-            && self.min_lng <= other.max_lng && self.max_lng >= other.min_lng
+        let latitude_intersects =
+            self.min_lat <= other.max_lat && self.max_lat >= other.min_lat;
+        let self_wraps = self.min_lng > self.max_lng;
+        let other_wraps = other.min_lng > other.max_lng;
+        let longitude_intersects = match (self_wraps, other_wraps) {
+            (true, true) => true,
+            (true, false) => {
+                other.max_lng >= self.min_lng || other.min_lng <= self.max_lng
+            }
+            (false, true) => {
+                self.max_lng >= other.min_lng || self.min_lng <= other.max_lng
+            }
+            (false, false) => {
+                self.min_lng <= other.max_lng && self.max_lng >= other.min_lng
+            }
+        };
+
+        latitude_intersects && longitude_intersects
     }
 }
 
