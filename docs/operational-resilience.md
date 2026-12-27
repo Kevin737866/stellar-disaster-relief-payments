@@ -38,7 +38,7 @@ Consequences worth internalising:
 | `submit_oracle_data` | `aid_registry.rs` | Enforces staleness, future tolerance, replay protection |
 | `execute_trigger` | `aid_registry.rs` | Only counts oracle records newer than `ORACLE_STALENESS_SECS` |
 | `cleanup_expired_funds` | `aid_registry.rs` | Deactivates funds where `now > expires_at` |
-| `recall_unused_funds` | `aid_registry.rs` | Measures `age_seconds = now - created_at` against a minimum age |
+| `submit_disbursement`, `submit_batch_disbursement`, `execute_multi_sig_release`, `allocate_funds`, `recall_unused_funds` | `aid_registry.rs` | Independently reject funds whose `expires_at` has passed, regardless of `is_active` |
 | `allocate_funds` | `aid_registry.rs` | Sets `allocated_at = now` |
 | `create_transfer` | `cash_transfer.rs` | Sets `created_at = now`; caller supplies `expires_at` |
 | `spend` | `cash_transfer.rs` | **Refuses** when `now > expires_at` |
@@ -183,7 +183,47 @@ context. There is no event emitted for pause transitions; watch the read.
 
 ---
 
-## 5. Known sharp edges
+## 5. Fund expiry cleanup contract
+
+`cleanup_expired_funds` is a **flag-flipping sweep**, not the enforcement
+mechanism. It walks the fund registry and sets `is_active = false` on any fund
+where `now > expires_at`. It is idempotent: running it twice, or running it
+when nothing has expired, is a no-op.
+
+### Enforcement does not depend on cleanup
+
+Every state-mutating path that moves value out of a fund or allocates it
+(`submit_disbursement`, `submit_batch_disbursement`, `execute_multi_sig_release`,
+`allocate_funds`, `recall_unused_funds`) checks `expires_at` against
+`env.ledger().timestamp()` directly and rejects an expired fund **even if
+`cleanup_expired_funds` has never run**. A stale `is_active = true` flag can
+therefore never authorise a disbursement or release.
+
+The practical consequence: cleanup is a hygiene and indexing operation. It
+keeps active-fund listings accurate for off-chain consumers and monitoring,
+but correctness does not hinge on how often it runs. Do not treat a missed
+cleanup as a security incident.
+
+### Recommended cadence
+
+- **After any ledger stall or halt-and-restart** (§3) — sweep immediately once
+  ledgers resume, since expiry checks become effective retroactively for
+  anything whose `expires_at` passed while time was frozen.
+- **On a regular schedule** — e.g. hourly, or at least once per close-time
+  period — so active-fund listings stay close to reality for the UI and SDK.
+- **Before any bulk reporting or reconciliation** that reads active-fund lists.
+
+### Monitoring
+
+Alert on **funds past `expires_at` that are still flagged `is_active = true`**.
+A growing count means cleanup has stopped running (or the caller lacks
+authorisation) even though enforcement is still safe. Pair the alert with the
+age of the oldest such fund so a stalled sweep is visible before listings drift
+far from reality.
+
+---
+
+## 6. Known sharp edges
 
 Found while documenting the above. None are fixed here.
 
@@ -212,4 +252,5 @@ during a pause.** They are not in the guarded list above, deliberately — they
 reduce state rather than move value. But if a pause is raised and the ledger
 stalls, cleanup cannot run, so the "after the ledger resumes" step of the
 runbook must wait for the pause to be lifted or the pause to be bypassed for
-cleanup.
+cleanup. Note that this only delays the flag sweep: expired funds are still
+rejected by the state-mutating paths in §5 while the pause is raised.

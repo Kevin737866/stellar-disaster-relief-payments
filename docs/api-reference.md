@@ -126,7 +126,7 @@ pub fn add_trigger(
     auto_release_amount: U256,
     geofence_latitude: i64,     // degrees × 1e6
     geofence_longitude: i64,    // degrees × 1e6
-    geofence_radius_km: u64,
+    geofence_radius_km: u64,    // kilometers (not meters; cf. GeofenceZone.radius_meters)
     min_oracle_confirmations: u32,
 )
 ```
@@ -302,15 +302,45 @@ Returns `true` if verification score ≥ 70%.
 
 #### `restore_access`
 
-Restores account access using a recovery code.
+Restores account access using a recovery secret.
+
+The contract derives recovery codes with a per-code random salt
+(`SHA-256(salt || beneficiary_id || index)`), so restoration takes the
+raw secret string — never a precomputed hash.
 
 ```rust
 pub fn restore_access(
     env: Env,
     beneficiary_id: String,
-    recovery_code: BytesN<32>,
+    recovery_secret: String,
     new_wallet: Address,
 ) -> bool
+```
+
+---
+
+#### `update_location`
+
+Updates a beneficiary's location (displacement tracking). Subject to a
+rate limit and, when the corroboration policy is enabled, to an NGO-held
+corroborator address.
+
+```rust
+pub fn update_location(
+    env: Env,
+    beneficiary: Address,
+    beneficiary_id: String,
+    new_location: String,
+    corroborator: Option<Address>,
+)
+```
+
+Related policy hooks (admin-only setters, plus a public read):
+
+```rust
+pub fn set_location_rate_limit(env: Env, admin: Address, min_interval_secs: u64)
+pub fn set_location_corroboration_required(env: Env, admin: Address, required: bool)
+pub fn get_location_policy(env: Env) -> (bool, u64)
 ```
 
 ---
@@ -628,7 +658,13 @@ pub fn assign_transporter(
 
 #### `confirm_delivery`
 
-Records final delivery confirmation from recipient.
+Records a delivery event from a recipient. Received quantities must be positive
+and no greater than the shipment's outstanding quantity. A short delivery leaves
+the shipment in `"partially_delivered"`; additional confirmations are accepted
+while quantity remains outstanding. The shipment becomes `"delivered"` only when
+the sum of accepted confirmations equals its declared quantity. Zero-quantity,
+over-delivery, and confirmations for delivered or lost shipments are rejected.
+No exception path for shortages is currently supported.
 
 ```rust
 pub fn confirm_delivery(
@@ -642,7 +678,8 @@ pub fn confirm_delivery(
 )
 ```
 
-Sets shipment status to `"delivered"`.
+Sets shipment status to `"partially_delivered"` or `"delivered"` based on the
+cumulative confirmed quantity.
 
 ---
 
@@ -656,13 +693,25 @@ pub fn get_shipment(env: Env, shipment_id: String) -> Option<SupplyShipment>
 
 #### `get_shipment_history`
 
-Returns full shipment history including delivery confirmation.
+Returns the shipment and its latest delivery confirmation.
 
 ```rust
 pub fn get_shipment_history(
     env: Env,
     shipment_id: String,
 ) -> (Option<SupplyShipment>, Option<RecipientConfirmation>)
+```
+
+#### `get_delivery_confirmations`
+
+Returns all accepted delivery confirmations in receipt order. Their
+`received_quantity` values sum to the quantity accounted for so far.
+
+```rust
+pub fn get_delivery_confirmations(
+    env: Env,
+    shipment_id: String,
+) -> Vec<RecipientConfirmation>
 ```
 
 ---
@@ -673,7 +722,8 @@ pub fn get_shipment_history(
 |--------|---------|
 | `"in_transit"` | Initial state after creation |
 | `"at_checkpoint"` | More than 2 checkpoints logged |
-| `"delivered"` | `confirm_delivery` called |
+| `"partially_delivered"` | At least one delivery confirmation exists, with quantity outstanding |
+| `"delivered"` | Confirmed delivery quantity equals the declared shipment quantity |
 | `"lost"` | Manually marked lost |
 
 ---
@@ -803,6 +853,71 @@ await client.confirmDelivery(shipmentId, params)  // Confirm receipt
 await client.getShipment(shipmentId)              // Fetch shipment
 await client.getShipmentHistory(shipmentId)       // Full history
 ```
+
+---
+
+## Geofence Utilities (`geo` module)
+
+The `geo` module provides shared geographic primitives used by
+BeneficiaryManager, MerchantNetwork, and SupplyChainTracker.
+
+---
+
+#### `GeofenceZone` struct
+
+```rust
+pub struct GeofenceZone {
+    pub zone_name: String,
+    pub center: GeoPoint,
+    pub radius_meters: u32,   // meters, not kilometers
+    pub is_safe: bool,
+}
+```
+
+| Field | Type | Unit | Description |
+|-------|------|------|-------------|
+| `zone_name` | `String` | — | Human-readable label for the zone |
+| `center` | `GeoPoint` | degrees (WGS84) | Center point of the circular geofence |
+| `radius_meters` | `u32` | **meters** | Radius of the geofence; use `radius_km()` for the km equivalent |
+| `is_safe` | `bool` | — | Whether the zone is a designated safe area |
+
+#### `GeofenceZone::contains`
+
+Checks whether a point lies inside the geofence.
+
+```rust
+pub fn contains(&self, point: &GeoPoint) -> bool
+```
+
+**Boundary semantics:** The boundary is **inclusive**. A point whose
+Haversine distance from `center` equals exactly `radius_meters / 1000.0` km
+is considered inside the zone. The comparison is `distance_km <=
+radius_meters / 1000.0`.
+
+| Scenario | Result |
+|----------|--------|
+| Point at exactly the configured radius | **Included** (returns `true`) |
+| Point just inside the radius | **Included** (returns `true`) |
+| Point just outside the radius | **Excluded** (returns `false`) |
+
+#### `GeoPoint::is_within_radius`
+
+Checks whether a point is within `radius_km` (km) of a center point. The
+boundary is **inclusive** (`distance <= radius_km`).
+
+```rust
+pub fn is_within_radius(&self, center: &GeoPoint, radius_km: f64) -> bool
+```
+
+#### `GeoPoint::distance_to`
+
+Haversine great-circle distance between two points, in kilometers.
+
+```rust
+pub fn distance_to(&self, other: &GeoPoint) -> f64
+```
+
+Uses `EARTH_RADIUS_KM = 6371.0` (WGS84 mean radius).
 
 ---
 

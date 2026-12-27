@@ -3,7 +3,7 @@
 All notable changes to this project are documented in this file.
 For the complete deployment status and issue ledger, see [`docs/shipped-features.md`](docs/shipped-features.md).
 
-## [v0.2.0] - Staged (Next Release)
+## [v0.2.0] - Staged \
 
 ### Added
 - **RBAC Enforcement (#223)**:

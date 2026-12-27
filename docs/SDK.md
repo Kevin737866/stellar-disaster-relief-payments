@@ -564,11 +564,16 @@ async listBeneficiariesByDisaster(disasterId: string): Promise<BeneficiaryProfil
 
 Update a beneficiary's current location.
 
+Pass `corroboratorSecret` (an NGO-held keypair secret) when the contract's
+corroboration policy requires a corroborated location change; the
+transaction is then co-signed by the corroborator.
+
 ```typescript
 async updateLocation(
   beneficiaryKey: string,
   beneficiaryId: string,
-  newLocation: string
+  newLocation: string,
+  corroboratorSecret?: string
 ): Promise<string>
 ```
 

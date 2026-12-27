@@ -98,7 +98,28 @@ pub struct RecipientConfirmation {
 
 #[contractimpl]
 impl SupplyChainTracker {
-    /// Create a new supply shipment.
+    
+    /// Initialize this contract's independent RBAC registry (one-time, admin-signed).
+    pub fn initialize_access_control(env: Env, admin: Address, ngo: Address, gov: Address, un: Address) {
+        crate::rbac::initialize(&env, &admin, &ngo, &gov, &un);
+    }
+
+    /// Assign or combine role bits. Only an existing platform admin may call this.
+    pub fn assign_role(env: Env, caller: Address, target: Address, role_mask: u32) {
+        crate::rbac::assign_role(&env, &caller, &target, role_mask);
+    }
+
+    /// Revoke role bits. Admin self-revocation protection is enforced by RBAC.
+    pub fn revoke_role(env: Env, caller: Address, target: Address, role_mask: u32) {
+        crate::rbac::revoke_role(&env, &caller, &target, role_mask);
+    }
+
+    /// Read the assigned role bitmask for an address.
+    pub fn get_roles(env: Env, address: Address) -> u32 {
+        crate::rbac::get_roles(&env, &address)
+    }
+
+/// Create a new supply shipment.
     ///
     /// **Required role:** NGO
     /// 
@@ -229,7 +250,11 @@ impl SupplyChainTracker {
         };
 
         shipment.checkpoints.push_back(checkpoint);
-        if shipment.checkpoints.len() > 2 {
+        if shipment.checkpoints.len() > 2
+            && shipment.current_status != String::from_str(&env, "partially_delivered")
+            && shipment.current_status != String::from_str(&env, "delivered")
+            && shipment.current_status != String::from_str(&env, "lost")
+        {
             shipment.current_status = String::from_str(&env, "at_checkpoint");
         }
 
@@ -272,9 +297,9 @@ impl SupplyChainTracker {
         }
     }
 
-    /// Confirm final delivery.
+    /// Confirm a delivery event, which may be partial or complete.
     ///
-    /// Any authenticated address may confirm delivery (the recipient signs).
+    /// The authenticated caller must hold the recipient role.
     pub fn confirm_delivery(
         env: Env,
         recipient: Address,
@@ -301,15 +326,49 @@ impl SupplyChainTracker {
             None => panic!("Shipment not found"),
         };
 
+        if shipment.current_status == String::from_str(&env, "delivered")
+            || shipment.current_status == String::from_str(&env, "lost")
+        {
+            panic!("Shipment is already complete");
+        }
+
+        let delivery_history_key = Symbol::new(&env, "delivery_events");
+        let mut delivery_history: Map<String, Vec<RecipientConfirmation>> = env
+            .storage()
+            .instance()
+            .get(&delivery_history_key)
+            .unwrap_or(Map::new(&env));
+        let mut confirmations = delivery_history
+            .get(shipment_id.clone())
+            .unwrap_or(Vec::new(&env));
+        let mut total_received = U256::from_u64(0);
+        for previous_confirmation in confirmations.iter() {
+            total_received += previous_confirmation.received_quantity;
+        }
+
+        if received_quantity == U256::from_u64(0) {
+            panic!("Received quantity must be greater than zero");
+        }
+        let outstanding_quantity = shipment.quantity - total_received;
+        if received_quantity > outstanding_quantity {
+            panic!("Received quantity exceeds outstanding shipment quantity");
+        }
+
         let confirmation = RecipientConfirmation {
             shipment_id: shipment_id.clone(),
             recipient_id,
-            received_quantity,
+            received_quantity: received_quantity.clone(),
             received_at: env.ledger().timestamp(),
             condition_report,
             confirmed_by: recipient,
             photos,
         };
+
+        confirmations.push_back(confirmation.clone());
+        delivery_history.set(shipment_id.clone(), confirmations);
+        env.storage()
+            .instance()
+            .set(&delivery_history_key, &delivery_history);
 
         let confirmations_key = Symbol::new(&env, "confirmations");
         let mut confirmations: Map<String, RecipientConfirmation> = env
@@ -320,14 +379,25 @@ impl SupplyChainTracker {
         confirmations.set(shipment_id.clone(), confirmation);
         env.storage().instance().set(&confirmations_key, &confirmations);
 
-        shipment.current_status = String::from_str(&env, "delivered");
+        total_received += received_quantity;
+        shipment.current_status = if total_received == shipment.quantity {
+            String::from_str(&env, "delivered")
+        } else {
+            String::from_str(&env, "partially_delivered")
+        };
         shipments.set(shipment_id, shipment);
         env.storage().instance().set(&shipments_key, &shipments);
     }
 
     /// Report a shipment as lost.
     ///
-    /// Any authenticated address may report a loss (the reporter signs).
+    /// Authorized reporters only:
+    /// - shipment creator
+    /// - assigned transporter
+    /// - an address with ROLE_ADMIN or ROLE_NGO
+    ///
+    /// Unknown and terminal shipments are rejected. Unauthorized attempts leave
+    /// shipment state and checkpoint history unchanged.
     pub fn report_lost(env: Env, reporter: Address, shipment_id: String, reason: String) {
         reporter.require_auth();
 
@@ -338,23 +408,46 @@ impl SupplyChainTracker {
             .get(&shipments_key)
             .unwrap_or(Map::new(&env));
 
-        if let Some(mut shipment) = shipments.get(shipment_id.clone()) {
-            shipment.current_status = String::from_str(&env, "lost");
-            let loss_checkpoint = Checkpoint {
-                id: format!("loss_{}", shipment_id),
-                location: shipment.destination.clone(),
-                timestamp: env.ledger().timestamp(),
-                verified_by: reporter,
-                quantity_verified: U256::from_u64(0),
-                condition: String::from_str(&env, "lost"),
-                photos: Vec::new(&env),
-                notes: reason,
-                temperature: None,
-            };
-            shipment.checkpoints.push_back(loss_checkpoint);
-            shipments.set(shipment_id, shipment);
-            env.storage().instance().set(&shipments_key, &shipments);
+        let mut shipment = match shipments.get(shipment_id.clone()) {
+            Some(s) => s,
+            None => panic!("Shipment not found"),
+        };
+
+        if shipment.current_status == String::from_str(&env, "delivered")
+            || shipment.current_status == String::from_str(&env, "lost")
+        {
+            panic!("Shipment is already in a terminal state");
         }
+
+        let is_creator = shipment.creator == reporter;
+        let is_assigned_transporter = match &shipment.assigned_transporter {
+            Some(t) => t == &reporter,
+            None => false,
+        };
+        let has_authorized_role = crate::rbac::has_any_role(
+            &env,
+            &reporter,
+            crate::rbac::ROLE_ADMIN | crate::rbac::ROLE_NGO,
+        );
+        if !(is_creator || is_assigned_transporter || has_authorized_role) {
+            panic!("Unauthorized: caller is not authorized to report this shipment as lost");
+        }
+
+        shipment.current_status = String::from_str(&env, "lost");
+        let loss_checkpoint = Checkpoint {
+            id: String::from_str(&env, "loss_report"),
+            location: shipment.destination.clone(),
+            timestamp: env.ledger().timestamp(),
+            verified_by: reporter,
+            quantity_verified: U256::from_u64(0),
+            condition: String::from_str(&env, "lost"),
+            photos: Vec::new(&env),
+            notes: reason,
+            temperature: None,
+        };
+        shipment.checkpoints.push_back(loss_checkpoint);
+        shipments.set(shipment_id, shipment);
+        env.storage().instance().set(&shipments_key, &shipments);
     }
 
     // ── Read-only helpers ────────────────────────────────────────────────────
@@ -389,6 +482,19 @@ impl SupplyChainTracker {
             shipments.get(shipment_id.clone()),
             confirmations.get(shipment_id),
         )
+    }
+
+    /// Return all accepted delivery confirmations for a shipment, in receipt order.
+    pub fn get_delivery_confirmations(env: Env, shipment_id: String) -> Vec<RecipientConfirmation> {
+        let delivery_history_key = Symbol::new(&env, "delivery_events");
+        let delivery_history: Map<String, Vec<RecipientConfirmation>> = env
+            .storage()
+            .instance()
+            .get(&delivery_history_key)
+            .unwrap_or(Map::new(&env));
+        delivery_history
+            .get(shipment_id)
+            .unwrap_or(Vec::new(&env))
     }
 
     pub fn get_active_shipments(env: Env) -> Vec<SupplyShipment> {
@@ -432,7 +538,10 @@ impl SupplyChainTracker {
         radius_km: f64,
     ) -> Vec<SupplyShipment> {
         let center = GeoPoint::new(latitude, longitude).unwrap();
-        let bounds = GeoBounds::from_radius(&center, radius_km);
+        let bounds = match GeoBounds::from_radius(&center, radius_km) {
+            Ok(bounds) => bounds,
+            Err(_) => return Vec::new(&env),
+        };
         
         let shipments_key = Symbol::new(&env, "shipments");
         let shipments: Map<String, SupplyShipment> = env

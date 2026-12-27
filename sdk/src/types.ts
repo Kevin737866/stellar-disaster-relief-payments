@@ -27,6 +27,10 @@ export interface VerificationFactor {
 
 export interface RecoveryCode {
   beneficiaryId: string;
+  /** Random per-code salt applied by the contract's salted derivation. */
+  salt?: string;
+  /** Position of this code within the generated set (0-based). */
+  index?: number;
   codeHash: string;
   createdAt: number;
   expiresAt: number;
@@ -342,6 +346,8 @@ export interface NetworkConfig {
   horizonUrl: string;
   /** Default TTL in milliseconds for cached read results. Defaults to 30 000. */
   cacheTtlMs?: number;
+  /** Base fee (stroops) for transactions. Defaults to "100"; raise during congestion. */
+  baseFee?: string;
   contractIds: {
     platform: string;
     aidRegistry: string;
@@ -546,6 +552,8 @@ export interface OfflineAuthCode {
   expiresAt: number;
   signature: string;
   checksum?: string; // For paper codes
+  /** Single-use identifier; present on SMS/USSD challenges. */
+  challengeId?: string;
 }
 
 export interface BluetoothMeshNode {

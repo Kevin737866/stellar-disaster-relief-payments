@@ -1,4 +1,4 @@
-# UI Privacy, Registration Configuration, Recovery & Accessibility — Resolutions for Issues #204, #209, #210, #212
+# UI Privacy, Registration Configuration, Recovery & Accessibility ]
 
 Documentation-only resolution of the four open UI issues assigned to this work. Every
 finding below was verified against `master` at commit `b28cd5e` (current head at the

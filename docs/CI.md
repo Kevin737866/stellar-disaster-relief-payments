@@ -1,7 +1,6 @@
 # Continuous Integration
 
-CI is defined in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) and runs on
-every pull request and on pushes to `master` / `main`.
+CI is defined in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) \
 
 ## Jobs and gates
 

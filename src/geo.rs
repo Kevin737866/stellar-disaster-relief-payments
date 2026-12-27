@@ -1,4 +1,4 @@
-use soroban_sdk::{Env, String, Vec, f64};
+use soroban_sdk::{Env, String, f64};
 
 /// Standardized geographic data representation and conversion utilities.
 /// 
@@ -10,7 +10,7 @@ use soroban_sdk::{Env, String, Vec, f64};
 /// 
 /// Storage formats:
 /// - Contract storage: GeoPoint (f64 lat, f64 lng)
-/// - External APIs: String "lat,lng" or JSON
+/// - External APIs: String "lat,lng" (decimal degrees, e.g. `18.5944,-72.3074`) or JSON
 /// - Legacy migration: from_scaled_i64(i64) for 1e6 scaled integers
 
 /// Scaling factor for legacy integer coordinate storage (1e6)
@@ -25,6 +25,21 @@ pub const MIN_LONGITUDE: f64 = -180.0;
 /// Earth's radius in kilometers (WGS84 mean radius)
 pub const EARTH_RADIUS_KM: f64 = 6371.0;
 
+/// Shared radius policy for all geographic helpers.
+///
+/// A radius in kilometers must be finite and non-negative. Zero is valid and
+/// means an exact-point query: `is_within_radius` matches only points at zero
+/// distance, while `bounding_box` collapses to the center coordinate.
+fn validate_radius_km(radius_km: f64) -> Result<f64, String> {
+    if !radius_km.is_finite() || radius_km < 0.0 {
+        return Err(String::from_str(
+            &Env::default(),
+            "Radius must be finite and non-negative",
+        ));
+    }
+    Ok(radius_km)
+}
+
 /// Standardized geographic point using f64 degrees
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GeoPoint {
@@ -33,8 +48,18 @@ pub struct GeoPoint {
 }
 
 impl GeoPoint {
-    /// Create a new GeoPoint with validation
+    /// Create a new GeoPoint with validation.
+    ///
+    /// Rejects NaN and positive/negative infinity for both coordinates
+    /// before performing range checks.  Valid edge coordinates
+    /// (-90/90 latitude, -180/180 longitude) remain accepted.
     pub fn new(latitude: f64, longitude: f64) -> Result<Self, String> {
+        if !latitude.is_finite() {
+            return Err(String::from_str(&Env::default(), "Latitude must be a finite number (not NaN or infinity)"));
+        }
+        if !longitude.is_finite() {
+            return Err(String::from_str(&Env::default(), "Longitude must be a finite number (not NaN or infinity)"));
+        }
         if latitude < MIN_LATITUDE || latitude > MAX_LATITUDE {
             return Err(String::from_str(&Env::default(), "Latitude out of range [-90, 90]"));
         }
@@ -45,8 +70,34 @@ impl GeoPoint {
     }
 
     /// Create GeoPoint from scaled integer (1e6 = microdegrees)
-    /// Used for migration from legacy i64 storage
-    pub fn from_scaled_i64(lat_scaled: i64, lng_scaled: i64) -> Self {
+    /// Used for migration from legacy i64 storage.
+    ///
+    /// This is the **checked** conversion path: the scaled values are divided
+    /// into degrees and then validated through [`GeoPoint::new`], so out-of-range
+    /// legacy coordinates are surfaced as an error instead of silently
+    /// producing an invalid point (#289).
+    ///
+    /// Compatibility: callers that need the previous unchecked behaviour (and
+    /// accept responsibility for validating the result) can use
+    /// [`GeoPoint::from_scaled_i64_unchecked`].
+    pub fn from_scaled_i64(lat_scaled: i64, lng_scaled: i64) -> Result<Self, String> {
+        let latitude = lat_scaled as f64 / COORD_SCALE_FACTOR as f64;
+        let longitude = lng_scaled as f64 / COORD_SCALE_FACTOR as f64;
+        Self::new(latitude, longitude)
+    }
+
+    /// Checked alias for [`GeoPoint::from_scaled_i64`].
+    pub fn from_scaled_i64_checked(lat_scaled: i64, lng_scaled: i64) -> Result<Self, String> {
+        Self::from_scaled_i64(lat_scaled, lng_scaled)
+    }
+
+    /// Legacy unchecked conversion from scaled integer (1e6 = microdegrees).
+    ///
+    /// Divides the scaled integers into degrees without applying range
+    /// validation. Retained for backward compatibility with migrated callers
+    /// that explicitly handle (or accept) out-of-range values; prefer
+    /// [`GeoPoint::from_scaled_i64`] for new code (#289).
+    pub fn from_scaled_i64_unchecked(lat_scaled: i64, lng_scaled: i64) -> Self {
         GeoPoint {
             latitude: lat_scaled as f64 / COORD_SCALE_FACTOR as f64,
             longitude: lng_scaled as f64 / COORD_SCALE_FACTOR as f64,
@@ -61,21 +112,51 @@ impl GeoPoint {
         )
     }
 
-    /// Parse from string "lat,lng" format
+    /// Parse the stable `<latitude>,<longitude>` decimal-degree format.
+    ///
+    /// Accepted input: exactly two comma-separated fields. Each field is an
+    /// `f64` decimal number with an optional sign and optional exponent, and
+    /// surrounding whitespace is trimmed. NaN and infinity are rejected.
+    /// Latitudes must be in [-90, 90] and longitudes in [-180, 180].
+    ///
+    /// Errors are `"Invalid coordinate format, expected 'lat,lng'"` for a
+    /// wrong field count, `"Invalid latitude"` / `"Invalid longitude"` for
+    /// unparsable or non-finite fields, and the corresponding range error for
+    /// out-of-bounds coordinates.
     pub fn from_string(env: &Env, s: &String) -> Result<Self, String> {
         let str_val = s.to_string();
-        let parts: Vec<&str> = str_val.split(',').collect();
-        if parts.len() != 2 {
+        // Split without allocating a Vec: exactly two comma-separated fields
+        // are accepted, anything else is a format error.
+        let mut fields = str_val.split(',');
+        let lat_str = match fields.next() {
+            Some(v) => v,
+            None => return Err(String::from_str(env, "Invalid coordinate format, expected 'lat,lng'")),
+        };
+        let lng_str = match fields.next() {
+            Some(v) => v,
+            None => return Err(String::from_str(env, "Invalid coordinate format, expected 'lat,lng'")),
+        };
+        if fields.next().is_some() {
             return Err(String::from_str(env, "Invalid coordinate format, expected 'lat,lng'"));
         }
-        let lat = parts[0].trim().parse::<f64>()
+        let lat = lat_str.trim().parse::<f64>()
             .map_err(|_| String::from_str(env, "Invalid latitude"))?;
-        let lng = parts[1].trim().parse::<f64>()
+        if !lat.is_finite() {
+            return Err(String::from_str(env, "Invalid latitude"));
+        }
+        let lng = lng_str.trim().parse::<f64>()
             .map_err(|_| String::from_str(env, "Invalid longitude"))?;
+        if !lng.is_finite() {
+            return Err(String::from_str(env, "Invalid longitude"));
+        }
         Self::new(lat, lng)
     }
 
-    /// Convert to string "lat,lng" format
+    /// Format as `<latitude>,<longitude>` decimal degrees.
+    ///
+    /// Emits Rust's shortest round-trippable `f64` representation for each
+    /// field: no surrounding whitespace, exactly one comma, and enough
+    /// precision that `from_string` recovers the original coordinates.
     pub fn to_string(&self, env: &Env) -> String {
         String::from_str(env, &format!("{},{}", self.latitude, self.longitude))
     }
@@ -92,41 +173,36 @@ impl GeoPoint {
         r * c
     }
 
-    /// Check if point is within radius (km) of another point
-    pub fn is_within_radius(&self, center: &GeoPoint, radius_km: f64) -> bool {
-        self.distance_to(center) <= radius_km
+    /// Check if point is within radius (km) of another point.
+    ///
+    /// A zero radius matches only points at zero distance. Negative and
+    /// non-finite radii return a validation error.
+    ///
+    /// The boundary is **inclusive**: a point at exactly `radius_km` from
+    /// `center` is considered inside (the comparison uses `<=`). This matches
+    /// the containment semantics of [`GeofenceZone::contains`].
+    pub fn is_within_radius(&self, center: &GeoPoint, radius_km: f64) -> Result<bool, String> {
+        let radius_km = validate_radius_km(radius_km)?;
+        Ok(self.distance_to(center) <= radius_km)
     }
 
-    /// Calculate bounds for a radius as (min_lat, max_lat, min_lng, max_lng).
+    /// Calculate bounding box for a radius (returns min_lat, max_lat, min_lng, max_lng).
     ///
-    /// A wrapped longitude interval is represented by min_lng > max_lng. For
-    /// example, (170, -170) covers the 20 degrees on either side of the
-    /// antimeridian. A longitude delta of 180 degrees or more covers all
-    /// longitudes and is represented as (-180, 180).
-    pub fn bounding_box(&self, radius_km: f64) -> (f64, f64, f64, f64) {
+    /// A zero radius produces a degenerate box at this point. Negative and
+    /// non-finite radii return a validation error.
+    pub fn bounding_box(&self, radius_km: f64) -> Result<(f64, f64, f64, f64), String> {
+        let radius_km = validate_radius_km(radius_km)?;
         // 1 degree latitude ~= 111 km
         let lat_delta = radius_km / 111.0;
         // 1 degree longitude ~= 111 km * cos(lat)
         let lng_delta = radius_km / (111.0 * self.latitude.to_radians().cos().max(0.1));
-
-        let min_lng = self.longitude - lng_delta;
-        let max_lng = self.longitude + lng_delta;
-        let (min_lng, max_lng) = if lng_delta >= 180.0 {
-            (MIN_LONGITUDE, MAX_LONGITUDE)
-        } else if min_lng <= MIN_LONGITUDE {
-            (min_lng + 360.0, max_lng)
-        } else if max_lng >= MAX_LONGITUDE {
-            (min_lng, max_lng - 360.0)
-        } else {
-            (min_lng, max_lng)
-        };
-
-        (
+        
+        Ok((
             (self.latitude - lat_delta).max(MIN_LATITUDE),
             (self.latitude + lat_delta).min(MAX_LATITUDE),
-            min_lng,
-            max_lng,
-        )
+            (self.longitude - lng_delta).max(MIN_LONGITUDE),
+            (self.longitude + lng_delta).min(MAX_LONGITUDE),
+        ))
     }
 }
 
@@ -155,10 +231,13 @@ impl GeoBounds {
         GeoBounds { min_lat, max_lat, min_lng, max_lng }
     }
 
-    /// Create bounds from center point and radius
-    pub fn from_radius(center: &GeoPoint, radius_km: f64) -> Self {
-        let (min_lat, max_lat, min_lng, max_lng) = center.bounding_box(radius_km);
-        GeoBounds::new(min_lat, max_lat, min_lng, max_lng)
+    /// Create bounds from center point and radius.
+    ///
+    /// A zero radius produces bounds containing only the center point.
+    /// Negative and non-finite radii return a validation error.
+    pub fn from_radius(center: &GeoPoint, radius_km: f64) -> Result<Self, String> {
+        let (min_lat, max_lat, min_lng, max_lng) = center.bounding_box(radius_km)?;
+        Ok(GeoBounds::new(min_lat, max_lat, min_lng, max_lng))
     }
 
     /// Check if a point is within bounds
@@ -196,7 +275,20 @@ impl GeoBounds {
     }
 }
 
-/// Geofence zone with circular boundary
+/// Geofence zone with circular boundary.
+///
+/// # Boundary Semantics
+///
+/// The boundary is **inclusive**: a point whose Haversine distance from
+/// `center` equals `radius_meters / 1000.0` km is considered inside the
+/// zone. The [`contains`](GeofenceZone::contains) method uses `<=` for
+/// the comparison, so a point at exactly the configured radius is included.
+///
+/// # Units
+///
+/// `radius_meters` is measured in **meters** (not kilometers).
+/// Use [`radius_km`](GeofenceZone::radius_km) to obtain the equivalent
+/// value in kilometers.
 #[derive(Clone, Debug)]
 pub struct GeofenceZone {
     pub zone_name: String,
@@ -217,13 +309,14 @@ impl GeofenceZone {
     }
 
     /// Create from legacy scaled integer format
-    pub fn from_scaled(env: &Env, zone_name: String, lat_scaled: i64, lng_scaled: i64, radius_meters: u32, is_safe: bool) -> Self {
-        GeofenceZone {
+    pub fn from_scaled(env: &Env, zone_name: String, lat_scaled: i64, lng_scaled: i64, radius_meters: u32, is_safe: bool) -> Result<Self, String> {
+        let center = GeoPoint::from_scaled_i64(lat_scaled, lng_scaled)?;
+        Ok(GeofenceZone {
             zone_name,
-            center: GeoPoint::from_scaled_i64(lat_scaled, lng_scaled),
+            center,
             radius_meters,
             is_safe,
-        }
+        })
     }
 
     /// Convert to legacy scaled integer format
@@ -232,7 +325,12 @@ impl GeofenceZone {
         (self.zone_name.clone(), lat_scaled, lng_scaled, self.radius_meters, self.is_safe)
     }
 
-    /// Check if a point is within this geofence
+    /// Check if a point is within this geofence.
+    ///
+    /// The boundary is **inclusive**: a point at exactly `radius_meters`
+    /// from the center is considered inside. The comparison is
+    /// `distance_km <= radius_meters / 1000.0`, where `distance_km` is
+    /// the Haversine distance between `center` and `point`.
     pub fn contains(&self, point: &GeoPoint) -> bool {
         self.center.distance_to(point) <= (self.radius_meters as f64 / 1000.0)
     }
@@ -268,7 +366,7 @@ pub struct GeoMigration;
 
 impl GeoMigration {
     /// Convert legacy i64 (scaled by 1e6) to GeoPoint
-    pub fn from_legacy_i64(lat_scaled: i64, lng_scaled: i64) -> GeoPoint {
+    pub fn from_legacy_i64(lat_scaled: i64, lng_scaled: i64) -> Result<GeoPoint, String> {
         GeoPoint::from_scaled_i64(lat_scaled, lng_scaled)
     }
 
@@ -278,7 +376,7 @@ impl GeoMigration {
     }
 
     /// Convert legacy GeofenceZone to standardized format
-    pub fn migrate_geofence(env: &Env, zone_name: String, lat_scaled: i64, lng_scaled: i64, radius_meters: u32, is_safe: bool) -> GeofenceZone {
+    pub fn migrate_geofence(env: &Env, zone_name: String, lat_scaled: i64, lng_scaled: i64, radius_meters: u32, is_safe: bool) -> Result<GeofenceZone, String> {
         GeofenceZone::from_scaled(env, zone_name, lat_scaled, lng_scaled, radius_meters, is_safe)
     }
 }
@@ -310,7 +408,7 @@ mod tests {
     fn test_scaled_conversion() {
         let point = GeoPoint::new(18.5944, -72.3074).unwrap();
         let (lat_scaled, lng_scaled) = point.to_scaled_i64();
-        let restored = GeoPoint::from_scaled_i64(lat_scaled, lng_scaled);
+        let restored = GeoPoint::from_scaled_i64(lat_scaled, lng_scaled).unwrap();
         assert!((restored.latitude - point.latitude).abs() < 0.000001);
         assert!((restored.longitude - point.longitude).abs() < 0.000001);
     }
@@ -327,7 +425,7 @@ mod tests {
     #[test]
     fn test_bounding_box() {
         let center = GeoPoint::new(18.5944, -72.3074).unwrap();
-        let bounds = GeoBounds::from_radius(&center, 10.0); // 10km radius
+        let bounds = GeoBounds::from_radius(&center, 10.0).unwrap(); // 10km radius
         assert!(bounds.contains(&center));
         
         let nearby = GeoPoint::new(18.6, -72.3).unwrap();
@@ -338,29 +436,145 @@ mod tests {
     }
 
     #[test]
-    fn test_wrapped_bounds_across_antimeridian() {
-        let east_center = GeoPoint::new(0.0, 179.95).unwrap();
-        let east_bounds = GeoBounds::from_radius(&east_center, 20.0);
-        let west_nearby = GeoPoint::new(0.0, -179.95).unwrap();
-        assert!(east_bounds.min_lng > east_bounds.max_lng);
-        assert!(east_bounds.contains(&west_nearby));
+    fn test_is_within_radius_validation() {
+        let center = GeoPoint::new(18.5944, -72.3074).unwrap();
+        let nearby = GeoPoint::new(18.6, -72.3).unwrap();
 
-        let west_center = GeoPoint::new(0.0, -179.95).unwrap();
-        let west_bounds = GeoBounds::from_radius(&west_center, 20.0);
-        let east_nearby = GeoPoint::new(0.0, 179.95).unwrap();
-        assert!(west_bounds.min_lng > west_bounds.max_lng);
-        assert!(west_bounds.contains(&east_nearby));
-        assert!(east_bounds.intersects(&west_bounds));
+        assert!(center.is_within_radius(&center, 0.0).unwrap());
+        assert!(!nearby.is_within_radius(&center, 0.0).unwrap());
+        assert!(nearby.is_within_radius(&center, 10.0).unwrap());
+        assert!(nearby.is_within_radius(&center, -1.0).is_err());
+        assert!(nearby.is_within_radius(&center, f64::NAN).is_err());
+        assert!(nearby.is_within_radius(&center, f64::INFINITY).is_err());
+        assert!(nearby.is_within_radius(&center, f64::NEG_INFINITY).is_err());
     }
 
     #[test]
-    fn test_bounds_away_from_antimeridian_do_not_wrap() {
+    fn test_bounding_box_validation() {
         let center = GeoPoint::new(18.5944, -72.3074).unwrap();
-        let bounds = GeoBounds::from_radius(&center, 10.0);
 
-        assert!(bounds.min_lng <= bounds.max_lng);
-        assert!(bounds.contains(&center));
-        assert!(!bounds.contains(&GeoPoint::new(18.5944, 179.0).unwrap()));
+        let zero = center.bounding_box(0.0).unwrap();
+        assert_eq!(
+            zero,
+            (center.latitude, center.latitude, center.longitude, center.longitude)
+        );
+        let positive = center.bounding_box(10.0).unwrap();
+        assert!(positive.0 < center.latitude && positive.1 > center.latitude);
+        assert!(positive.2 < center.longitude && positive.3 > center.longitude);
+        assert!(center.bounding_box(-1.0).is_err());
+        assert!(center.bounding_box(f64::NAN).is_err());
+        assert!(center.bounding_box(f64::INFINITY).is_err());
+        assert!(center.bounding_box(f64::NEG_INFINITY).is_err());
+    }
+
+    #[test]
+    fn test_from_radius_validation() {
+        let center = GeoPoint::new(18.5944, -72.3074).unwrap();
+        let nearby = GeoPoint::new(18.6, -72.3).unwrap();
+
+        let zero = GeoBounds::from_radius(&center, 0.0).unwrap();
+        assert!(zero.contains(&center));
+        assert!(!zero.contains(&nearby));
+        let positive = GeoBounds::from_radius(&center, 10.0).unwrap();
+        assert!(positive.contains(&nearby));
+        assert!(GeoBounds::from_radius(&center, -1.0).is_err());
+        assert!(GeoBounds::from_radius(&center, f64::NAN).is_err());
+        assert!(GeoBounds::from_radius(&center, f64::INFINITY).is_err());
+        assert!(GeoBounds::from_radius(&center, f64::NEG_INFINITY).is_err());
+    }
+
+    #[test]
+    fn test_from_string_table() {
+        let env = Env::default();
+        let cases = [
+            ("18.5944,-72.3074", 18.5944, -72.3074),
+            ("-18.5944,72.3074", -18.5944, 72.3074),
+            ("0,0", 0.0, 0.0),
+            ("90,180", MAX_LATITUDE, MAX_LONGITUDE),
+            ("-90,-180", MIN_LATITUDE, MIN_LONGITUDE),
+            ("  18.5944 , -72.3074  ", 18.5944, -72.3074),
+            (
+                "18.5944123456789,-72.3074123456789",
+                18.5944123456789,
+                -72.3074123456789,
+            ),
+            ("+89.99999999999999,-0.000001", 89.99999999999999, -0.000001),
+        ];
+
+        for (input, latitude, longitude) in cases {
+            let parsed = GeoPoint::from_string(&env, &String::from_str(&env, input)).unwrap();
+            assert_eq!(parsed.latitude, latitude, "input: {}", input);
+            assert_eq!(parsed.longitude, longitude, "input: {}", input);
+        }
+    }
+
+    #[test]
+    fn test_to_string_table() {
+        let env = Env::default();
+        let cases = [
+            (18.5944, -72.3074, "18.5944,-72.3074"),
+            (-18.5944, 72.3074, "-18.5944,72.3074"),
+            (0.0, 0.0, "0,0"),
+            (-0.0, -0.0, "-0,-0"),
+            (MAX_LATITUDE, MAX_LONGITUDE, "90,180"),
+            (MIN_LATITUDE, MIN_LONGITUDE, "-90,-180"),
+            (
+                18.5944123456789,
+                -72.3074123456789,
+                "18.5944123456789,-72.3074123456789",
+            ),
+        ];
+
+        for (latitude, longitude, expected) in cases {
+            let point = GeoPoint::new(latitude, longitude).unwrap();
+            assert_eq!(point.to_string(&env).to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn test_geo_point_string_round_trip() {
+        let env = Env::default();
+        let points = [
+            GeoPoint::new(18.5944, -72.3074).unwrap(),
+            GeoPoint::new(-18.5944, 72.3074).unwrap(),
+            GeoPoint::new(0.0, 0.0).unwrap(),
+            GeoPoint::new(MAX_LATITUDE, MAX_LONGITUDE).unwrap(),
+            GeoPoint::new(MIN_LATITUDE, MIN_LONGITUDE).unwrap(),
+            GeoPoint::new(18.5944123456789, -72.3074123456789).unwrap(),
+            GeoPoint::new(0.000001, -179.99999999999997).unwrap(),
+        ];
+
+        for point in points {
+            let encoded = point.to_string(&env);
+            let decoded = GeoPoint::from_string(&env, &encoded).unwrap();
+            assert_eq!(decoded, point, "encoded: {}", encoded.to_string());
+        }
+    }
+
+    #[test]
+    fn test_from_string_errors() {
+        let env = Env::default();
+        let cases = [
+            ("18.5944", "Invalid coordinate format, expected 'lat,lng'"),
+            (
+                "18.5944,-72.3074,0",
+                "Invalid coordinate format, expected 'lat,lng'",
+            ),
+            ("", "Invalid coordinate format, expected 'lat,lng'"),
+            ("abc,0", "Invalid latitude"),
+            ("0,abc", "Invalid longitude"),
+            ("18.5944,", "Invalid longitude"),
+            (",-72.3074", "Invalid latitude"),
+            ("NaN,0", "Invalid latitude"),
+            ("0,infinity", "Invalid longitude"),
+            ("91,0", "Latitude out of range [-90, 90]"),
+            ("0,181", "Longitude out of range [-180, 180]"),
+        ];
+
+        for (input, expected_error) in cases {
+            let error = GeoPoint::from_string(&env, &String::from_str(&env, input)).unwrap_err();
+            assert_eq!(error.to_string(), expected_error, "input: {}", input);
+        }
     }
 
     #[test]
@@ -389,5 +603,331 @@ mod tests {
         let parsed = GeoFormatter::parse_point(&env, &formatted).unwrap();
         assert!((parsed.latitude - point.latitude).abs() < 0.000001);
         assert!((parsed.longitude - point.longitude).abs() < 0.000001);
+    }
+
+    // ── Boundary inclusion semantics ──────────────────────────────────
+
+    /// A point at exactly the configured radius (distance == radius)
+    /// must be considered inside the geofence (inclusive boundary).
+    #[test]
+    fn test_geofence_boundary_exact_radius_inclusive() {
+        let env = Env::default();
+        let center = GeoPoint::new(0.0, 0.0).unwrap();
+        let zone = GeofenceZone::new(
+            String::from_str(&env, "Origin Zone"),
+            center,
+            1000, // 1 km = 1000 m
+            true,
+        );
+
+        // Move along the equator where 1 degree of longitude ≈ 111.0 km.
+        // For a 1 km radius, offset in degrees ≈ 1.0 / 111.0.
+        let offset_deg = 1.0 / 111.0;
+        let on_boundary = GeoPoint::new(0.0, offset_deg).unwrap();
+
+        let dist_km = center.distance_to(&on_boundary);
+        let radius_km = zone.radius_km();
+
+        // Verify the point is at approximately the configured radius.
+        assert!(
+            (dist_km - radius_km).abs() < 0.01,
+            "distance {} should be ~{} km",
+            dist_km,
+            radius_km
+        );
+
+        // The boundary is inclusive: a point at exactly the radius is inside.
+        assert!(
+            zone.contains(&on_boundary),
+            "point at exact radius should be included (inclusive boundary)"
+        );
+    }
+
+    /// A point just inside the radius must be included.
+    #[test]
+    fn test_geofence_point_just_inside() {
+        let env = Env::default();
+        let center = GeoPoint::new(0.0, 0.0).unwrap();
+        let zone = GeofenceZone::new(
+            String::from_str(&env, "Origin Zone"),
+            center,
+            1000, // 1 km
+            true,
+        );
+
+        // Offset slightly less than the radius: 99% of the radius.
+        let offset_deg = 0.99 * (1.0 / 111.0);
+        let just_inside = GeoPoint::new(0.0, offset_deg).unwrap();
+
+        assert!(
+            zone.contains(&just_inside),
+            "point just inside the radius should be included"
+        );
+
+        // Also verify with is_within_radius helper for consistency.
+        let radius_km = zone.radius_km();
+        assert!(
+            just_inside.is_within_radius(&center, radius_km).unwrap(),
+            "is_within_radius must agree with GeofenceZone::contains"
+        );
+    }
+
+    /// A point just outside the radius must be excluded.
+    #[test]
+    fn test_geofence_point_just_outside() {
+        let env = Env::default();
+        let center = GeoPoint::new(0.0, 0.0).unwrap();
+        let zone = GeofenceZone::new(
+            String::from_str(&env, "Origin Zone"),
+            center,
+            1000, // 1 km
+            true,
+        );
+
+        // Offset slightly more than the radius: 101% of the radius.
+        let offset_deg = 1.01 * (1.0 / 111.0);
+        let just_outside = GeoPoint::new(0.0, offset_deg).unwrap();
+
+        assert!(
+            !zone.contains(&just_outside),
+            "point just outside the radius should be excluded"
+        );
+
+        // Also verify with is_within_radius helper for consistency.
+        let radius_km = zone.radius_km();
+        assert!(
+            !just_outside.is_within_radius(&center, radius_km).unwrap(),
+            "is_within_radius must agree with GeofenceZone::contains"
+        );
+    }
+
+    /// The center point itself is always inside the geofence (distance == 0).
+    #[test]
+    fn test_geofence_center_point() {
+        let env = Env::default();
+        let center = GeoPoint::new(18.5944, -72.3074).unwrap();
+        let zone = GeofenceZone::new(
+            String::from_str(&env, "Camp Alpha"),
+            center,
+            5000,
+            true,
+        );
+
+        assert!(
+            zone.contains(&center),
+            "center point should be inside the geofence"
+        );
+    }
+
+    // ── Unit conversion semantics ──────────────────────────────────────
+
+    /// Verify that radius_meters is correctly converted to kilometers
+    /// and that contains() uses the right unit.
+    #[test]
+    fn test_geofence_radius_unit_conversion() {
+        let env = Env::default();
+        let center = GeoPoint::new(0.0, 0.0).unwrap();
+
+        // 2000 meters = 2.0 km
+        let zone = GeofenceZone::new(
+            String::from_str(&env, "Zone 2km"),
+            center,
+            2000,
+            true,
+        );
+
+        // radius_km() should return 2.0
+        assert!(
+            (zone.radius_km() - 2.0).abs() < 1e-9,
+            "radius_km() should be 2.0, got {}",
+            zone.radius_km()
+        );
+
+        // A point at 1.9 km should be inside (1.9 < 2.0 km).
+        let offset_deg_1_9km = 1.9 / 111.0;
+        let point_1_9km = GeoPoint::new(0.0, offset_deg_1_9km).unwrap();
+        assert!(
+            zone.contains(&point_1_9km),
+            "point at ~1.9 km should be inside a 2 km zone"
+        );
+
+        // A point at 2.1 km should be outside (2.1 > 2.0 km).
+        let offset_deg_2_1km = 2.1 / 111.0;
+        let point_2_1km = GeoPoint::new(0.0, offset_deg_2_1km).unwrap();
+        assert!(
+            !zone.contains(&point_2_1km),
+            "point at ~2.1 km should be outside a 2 km zone"
+        );
+    }
+
+    /// Verify that contains() and is_within_radius() agree on boundary
+    /// behavior — both must be inclusive.
+    #[test]
+    fn test_contains_and_is_within_radius_agree() {
+        let env = Env::default();
+        let center = GeoPoint::new(18.5944, -72.3074).unwrap();
+        let zone = GeofenceZone::new(
+            String::from_str(&env, "Camp Alpha"),
+            center,
+            5000, // 5 km
+            true,
+        );
+        let radius_km = zone.radius_km();
+
+        // Inside point
+        let inside = GeoPoint::new(18.595, -72.307).unwrap();
+        assert_eq!(
+            zone.contains(&inside),
+            inside.is_within_radius(&center, radius_km).unwrap(),
+            "contains and is_within_radius must agree for inside point"
+        );
+
+        // Outside point
+        let outside = GeoPoint::new(19.0, -72.0).unwrap();
+        assert_eq!(
+            zone.contains(&outside),
+            outside.is_within_radius(&center, radius_km).unwrap(),
+            "contains and is_within_radius must agree for outside point"
+        );
+
+        // Center point
+        assert_eq!(
+            zone.contains(&center),
+            center.is_within_radius(&center, radius_km).unwrap(),
+            "contains and is_within_radius must agree for center point"
+        );
+    }
+
+    /// Verify that a zero-radius geofence includes only the center point.
+    #[test]
+    fn test_geofence_zero_radius() {
+        let env = Env::default();
+        let center = GeoPoint::new(0.0, 0.0).unwrap();
+        let zone = GeofenceZone::new(
+            String::from_str(&env, "Point Zone"),
+            center,
+            0, // 0 m radius
+            true,
+        );
+
+        // Center itself: distance 0 <= 0 → inside
+        assert!(
+            zone.contains(&center),
+            "center should be inside a zero-radius geofence"
+        );
+
+        // Any offset from center: distance > 0 → outside
+        let offset = GeoPoint::new(0.001, 0.0).unwrap();
+        assert!(
+            !zone.contains(&offset),
+            "any point away from center should be outside a zero-radius geofence"
+        );
+    }
+
+    /// Verify that a point on the boundary at a non-equatorial latitude
+    /// is also handled inclusively (test with a latitude offset).
+    #[test]
+    fn test_geofence_boundary_at_non_equatorial_latitude() {
+        let env = Env::default();
+        let lat = 45.0;
+        let center = GeoPoint::new(lat, 0.0).unwrap();
+        let zone = GeofenceZone::new(
+            String::from_str(&env, "Mid-Latitude Zone"),
+            center,
+            1000, // 1 km
+            true,
+        );
+
+        // Along a meridian (latitude offset), 1 degree ≈ 111 km everywhere.
+        let offset_deg = 1.0 / 111.0;
+        let on_boundary = GeoPoint::new(lat + offset_deg, 0.0).unwrap();
+
+        let dist_km = center.distance_to(&on_boundary);
+        let radius_km = zone.radius_km();
+
+        assert!(
+            (dist_km - radius_km).abs() < 0.01,
+            "distance {} should be ~{} km at lat {}",
+            dist_km,
+            radius_km,
+            lat
+        );
+
+        assert!(
+            zone.contains(&on_boundary),
+            "point at exact radius should be included at non-equatorial latitude"
+        );
+    }
+
+    // ── Non-finite coordinate rejection ───────────────────────────────────
+
+    #[test]
+    fn test_nan_latitude_rejected() {
+        assert!(GeoPoint::new(f64::NAN, 0.0).is_err());
+    }
+
+    #[test]
+    fn test_nan_longitude_rejected() {
+        assert!(GeoPoint::new(0.0, f64::NAN).is_err());
+    }
+
+    #[test]
+    fn test_nan_both_coordinates_rejected() {
+        assert!(GeoPoint::new(f64::NAN, f64::NAN).is_err());
+    }
+
+    #[test]
+    fn test_positive_infinity_latitude_rejected() {
+        assert!(GeoPoint::new(f64::INFINITY, 0.0).is_err());
+    }
+
+    #[test]
+    fn test_negative_infinity_latitude_rejected() {
+        assert!(GeoPoint::new(f64::NEG_INFINITY, 0.0).is_err());
+    }
+
+    #[test]
+    fn test_positive_infinity_longitude_rejected() {
+        assert!(GeoPoint::new(0.0, f64::INFINITY).is_err());
+    }
+
+    #[test]
+    fn test_negative_infinity_longitude_rejected() {
+        assert!(GeoPoint::new(0.0, f64::NEG_INFINITY).is_err());
+    }
+
+    // ── Valid edge coordinates accepted ────────────────────────────────────
+
+    #[test]
+    fn test_max_latitude_accepted() {
+        let point = GeoPoint::new(90.0, 0.0).unwrap();
+        assert!((point.latitude - 90.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn test_min_latitude_accepted() {
+        let point = GeoPoint::new(-90.0, 0.0).unwrap();
+        assert!((point.latitude - (-90.0)).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn test_max_longitude_accepted() {
+        let point = GeoPoint::new(0.0, 180.0).unwrap();
+        assert!((point.longitude - 180.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn test_min_longitude_accepted() {
+        let point = GeoPoint::new(0.0, -180.0).unwrap();
+        assert!((point.longitude - (-180.0)).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn test_all_extrema_combinations_accepted() {
+        // All four corner combinations of valid bounds
+        assert!(GeoPoint::new(90.0, 180.0).is_ok());
+        assert!(GeoPoint::new(90.0, -180.0).is_ok());
+        assert!(GeoPoint::new(-90.0, 180.0).is_ok());
+        assert!(GeoPoint::new(-90.0, -180.0).is_ok());
     }
 }

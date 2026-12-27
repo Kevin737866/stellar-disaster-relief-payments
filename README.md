@@ -39,12 +39,7 @@ The Stellar Disaster Relief Platform leverages Stellar's fast, low-cost blockcha
    - Supply tracking dashboard
    - Fraud alert monitoring
 
-4. **Example Implementations**
-   - Earthquake response scenarios
-   - Refugee camp cash-for-work programs
-   - Drought relief water distribution
-   - Medical supply chain management
-   - Merchant network onboarding
+\
 
 ### Architecture notes
 

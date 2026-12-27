@@ -53,7 +53,40 @@ pub struct Transaction {
 
 #[contractimpl]
 impl CashTransfer {
-    /// Create a conditional cash transfer
+    
+    /// Initialize this contract's independent RBAC registry (one-time, admin-signed).
+    pub fn initialize_access_control(env: Env, admin: Address, ngo: Address, gov: Address, un: Address) {
+        crate::rbac::initialize(&env, &admin, &ngo, &gov, &un);
+    }
+
+    /// Assign or combine role bits. Only an existing platform admin may call this.
+    pub fn assign_role(env: Env, caller: Address, target: Address, role_mask: u32) {
+        crate::rbac::assign_role(&env, &caller, &target, role_mask);
+    }
+
+    /// Revoke role bits. Admin self-revocation protection is enforced by RBAC.
+    pub fn revoke_role(env: Env, caller: Address, target: Address, role_mask: u32) {
+        crate::rbac::revoke_role(&env, &caller, &target, role_mask);
+    }
+
+    /// Read the assigned role bitmask for an address.
+    pub fn get_roles(env: Env, address: Address) -> u32 {
+        crate::rbac::get_roles(&env, &address)
+    }
+
+    /// Validate token identifier used by conditional transfers.
+    ///
+    /// Policy: token identifiers are accepted as contract-provided strings but must be
+    /// non-empty and bounded in length to avoid malformed/abusive values. Deployments
+    /// that require a strict allowlist should enforce it at the integration layer or
+    /// extend this check with governance-managed supported token IDs.
+    fn validate_token(token: &String) {
+        if token.len() == 0 || token.len() > 64 {
+            panic!("Invalid token identifier");
+        }
+    }
+
+/// Create a conditional cash transfer
     pub fn create_transfer(
         env: Env,
         creator: Address,
@@ -66,12 +99,10 @@ impl CashTransfer {
         purpose: String,
     ) {
         creator.require_auth();
-        rbac::require_role(&env, &creator, ROLE_NGO);
-
-        // #239 — gated by the shared incident pause so a paused platform stops
-        // taking on new transfer obligations, not just new disbursements.
-        require_not_paused(&env);
-
+        crate::rbac::require_any_role(&env, &creator, crate::rbac::ROLE_NGO | crate::rbac::ROLE_ADMIN);
+        crate::rbac::require_any_role(&env, &creator, crate::rbac::ROLE_NGO | crate::rbac::ROLE_ADMIN);
+        Self::validate_token(&token);
+        
         // Check for duplicate transfer
         let transfers_key = Symbol::new(&env, "transfers");
         let transfers: Map<String, ConditionalTransfer> = env.storage().instance()
@@ -124,10 +155,9 @@ impl CashTransfer {
         location: String,
     ) -> bool {
         beneficiary.require_auth();
-
-        // #239 — spending is the primary path a pause must stop.
-        require_not_paused(&env);
-
+        crate::rbac::require_role(&env, &beneficiary, crate::rbac::ROLE_RECIPIENT);
+        crate::rbac::require_role(&env, &beneficiary, crate::rbac::ROLE_RECIPIENT);
+        
         let transfers_key = Symbol::new(&env, "transfers");
         let mut transfers: Map<String, ConditionalTransfer> = env.storage().instance()
             .get(&transfers_key)
@@ -179,22 +209,27 @@ impl CashTransfer {
             transfer.spent_amount += amount;
             transfer.remaining_amount -= amount;
             
-            // Update spending rule usage (bounded iteration)
+            // Update spending rule usage (bounded iteration).
+            // Usage tracking semantics:
+            // - category_limit: consumptive quota, so current_usage is incremented on approved spend.
+            // - merchant_whitelist/time_window/location_based: constraint rules (no consumptive usage),
+            //   so current_usage is intentionally left unchanged.
+            let mut updated_rules: Vec<SpendingRule> = Vec::new(&env);
             let mut rules_checked = 0u32;
             for mut rule in transfer.spending_rules.iter() {
-                if rules_checked >= MAX_SPENDING_RULES_CHECK {
-                    break; // Bound the iteration for performance
-                }
-                rules_checked += 1;
-                
-                if rule.rule_type == "category_limit" {
-                    if let Some(rule_category) = rule.parameters.get(&String::from_str(&env, "category")) {
-                        if rule_category == &category {
-                            rule.current_usage += amount;
+                if rules_checked < MAX_SPENDING_RULES_CHECK {
+                    rules_checked += 1;
+                    if rule.rule_type == "category_limit" {
+                        if let Some(rule_category) = rule.parameters.get(&String::from_str(&env, "category")) {
+                            if rule_category == &category {
+                                rule.current_usage += amount;
+                            }
                         }
                     }
                 }
+                updated_rules.push_back(rule);
             }
+            transfer.spending_rules = updated_rules;
             
             transfers.set(transfer_id.clone(), transfer);
             env.storage().instance().set(&transfers_key, &transfers);
@@ -298,6 +333,7 @@ impl CashTransfer {
     /// Recall unspent funds after expiry
     pub fn recall_funds(env: Env, creator: Address, transfer_id: String) -> U256 {
         creator.require_auth();
+        crate::rbac::require_any_role(&env, &creator, crate::rbac::ROLE_NGO | crate::rbac::ROLE_ADMIN);
         
         let transfers_key = Symbol::new(&env, "transfers");
         let mut transfers: Map<String, ConditionalTransfer> = env.storage().instance()
@@ -363,11 +399,8 @@ impl CashTransfer {
         new_expiry: u64,
     ) {
         creator.require_auth();
-
-        // #239 — extending an expiry keeps funds spendable, so it is gated
-        // with the rest of the value-moving paths.
-        require_not_paused(&env);
-
+        crate::rbac::require_any_role(&env, &creator, crate::rbac::ROLE_NGO | crate::rbac::ROLE_ADMIN);
+        
         let transfers_key = Symbol::new(&env, "transfers");
         let mut transfers: Map<String, ConditionalTransfer> = env.storage().instance()
             .get(&transfers_key)
@@ -382,8 +415,10 @@ impl CashTransfer {
         }
     }
 
-    /// Cleanup expired transfers (bounded scan for performance)
-    pub fn cleanup_expired_transfers(env: Env) {
+    /// Cleanup expired transfers
+    pub fn cleanup_expired_transfers(env: Env, operator: Address) {
+        operator.require_auth();
+        crate::rbac::require_any_role(&env, &operator, crate::rbac::ROLE_OPERATOR | crate::rbac::ROLE_ADMIN);
         let transfers_key = Symbol::new(&env, "transfers");
         let mut transfers: Map<String, ConditionalTransfer> = env.storage().instance()
             .get(&transfers_key)

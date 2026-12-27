@@ -16,7 +16,20 @@ export {
   isDisbursementPurposeCategory,
 } from './purposeTaxonomy';
 export { BeneficiaryIdentityClient } from './beneficiaryIdentity';
-export { OfflineAuthClient } from './offlineAuth';
+export {
+  OfflineAuthClient,
+  InMemorySMSChallengeStateStore,
+  MAX_PAPER_BACKUP_CODES,
+} from './offlineAuth';
+export type {
+  ConsumedSMSChallengeRecord,
+  IssuedSMSChallengeRecord,
+  OfflineAuthConfig,
+  SMSChallengeStateSnapshot,
+  SMSChallengeStateStore,
+  SMSChallengeValidationReason,
+  SMSChallengeValidationResult,
+} from './offlineAuth';
 export {
   MerchantClient,
   DEFAULT_MERCHANT_PAGE_SIZE,
@@ -38,11 +51,36 @@ import { TrackerClient } from './trackerClient';
 // Export Emergency Funds SDK
 export { EmergencyFundsClient } from './emergencyFunds';
 export { DonorTransparencyClient } from './donorTransparency';
+export type { TaxDeductionPolicy, TaxReceipt } from './donorTransparency';
+export type { ProofOfImpact, TrustedVerifier, ProofVerificationResult, TransparencyEntry } from './donorTransparency';
+export { VALID_TRANSACTION_TYPES } from './donorTransparency';
 export { FundExpiryNotificationsClient } from './fundExpiryNotifications';
+export type {
+  FundExpiryNotificationIdSource,
+  RegisterFundExpiryNotificationResult,
+} from './fundExpiryNotifications';
 export { DuplicatePreventionClient } from './duplicatePrevention';
 
 // Export Merchant Network SDK
-export { MerchantNetworkSDK } from './merchantNetwork';
+export {
+  MerchantNetworkSDK,
+  CATEGORY_FOOD,
+  CATEGORY_WATER,
+  CATEGORY_SHELTER,
+  CATEGORY_MEDICAL,
+  CATEGORY_CLOTHING,
+  CATEGORY_FUEL,
+  STATUS_PENDING,
+  STATUS_TRIAL,
+  STATUS_ACTIVE,
+  STATUS_SUSPENDED,
+  STATUS_GRADUATED,
+  PAYMENT_QR,
+  PAYMENT_USSD,
+  PAYMENT_NFC,
+  PAYMENT_OFFLINE,
+  PAYMENT_ONLINE,
+} from './merchantNetwork';
 export { MerchantApp } from './merchantApp';
 
 // Export i18n (Internationalization) Support
@@ -95,8 +133,28 @@ export const MAINNET_CONFIG = {
   }
 };
 
+const PLACEHOLDER_CONTRACT_ID_PATTERN = /PLACEHOLDER|CONTRACT_ID_HERE/i;
+
+export const assertConfiguredContractIds = (config: any): void => {
+  const ids = config?.contractIds;
+  if (!ids || typeof ids !== 'object') {
+    throw new Error(
+      'Invalid SDK config: "contractIds" is required. Provide deployed contract IDs for all SDK contracts.'
+    );
+  }
+
+  for (const [name, value] of Object.entries(ids)) {
+    if (typeof value !== 'string' || value.trim() === '' || PLACEHOLDER_CONTRACT_ID_PATTERN.test(value)) {
+      throw new Error(
+        `Invalid SDK contract ID for "${name}": "${String(value)}". Replace placeholder contract IDs with deployed contract addresses before initializing the SDK.`
+      );
+    }
+  }
+};
+
 // Export utility functions
 export const createDisasterReliefSDK = (config: any) => {
+  assertConfiguredContractIds(config);
   if (config.logging) {
     logger.configure(config.logging);
   }
