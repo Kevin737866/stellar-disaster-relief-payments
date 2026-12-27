@@ -4,6 +4,7 @@ import {
   Networks,
   TransactionBuilder,
   Keypair,
+  StrKey,
   BASE_FEE,
   SorobanRpc,
   scValToNative,
@@ -138,6 +139,8 @@ export class FundExpiryNotificationsClient {
     networkPassphrase: string = Networks.TESTNET,
     notificationStore: NotificationStore = new InMemoryNotificationStore()
   ) {
+    validateExpiryNotificationConfig(notificationConfig);
+
     this.contractId = contractId;
     this.signingKey = signingKey;
     this.server = server;
@@ -403,21 +406,86 @@ export class FundExpiryNotificationsClient {
   }
 
   /**
-   * Updates notification configuration
+   * Updates notification configuration.
+   *
+   * Scope and authorization:
+   * - `adminAddress` is only format-validated (Stellar public key) and recorded
+   *   as `requestedBy`; this method performs **no** on-chain admin check.
+   * - With a `configStore`, the merged configuration is saved through it and
+   *   the result reports `persistence: 'persistent'`. The store owns
+   *   authorization; a rejected write leaves in-memory configuration unchanged.
+   * - Without a store, only in-memory configuration changes, the result reports
+   *   `persistence: 'local'` and the update does **not** survive client
+   *   reconstruction.
+   *
+   * @throws NotificationConfigError `INVALID_ADMIN_ADDRESS`, `INVALID_CONFIG`,
+   * `UNAUTHORIZED` or `PERSISTENCE_FAILED`.
    */
   async updateNotificationConfig(
     adminAddress: string,
-    newConfig: ExpiryNotificationConfig
-  ): Promise<{ success: boolean; updatedAt: number }> {
-    try {
-      this.notificationConfig = { ...this.notificationConfig, ...newConfig };
+    newConfig: Partial<ExpiryNotificationConfig>
+  ): Promise<NotificationConfigUpdateResult> {
+    if (typeof adminAddress !== 'string' || !StrKey.isValidEd25519PublicKey(adminAddress)) {
+      throw new NotificationConfigError(
+        'INVALID_ADMIN_ADDRESS',
+        'adminAddress must be a valid Stellar public key'
+      );
+    }
+
+    if (!isPlainObject(newConfig)) {
+      throw new NotificationConfigError(
+        'INVALID_CONFIG',
+        'Notification configuration must be an object'
+      );
+    }
+
+    const merged: ExpiryNotificationConfig = {
+      ...this.notificationConfig,
+      ...newConfig,
+    };
+    validateExpiryNotificationConfig(merged);
+
+    const updatedAt = Math.floor(Date.now() / 1000);
+
+    if (this.configStore) {
+      try {
+        await this.configStore.save({
+          contractId: this.contractId,
+          config: { ...merged },
+          updatedAt,
+          requestedBy: adminAddress,
+        });
+      } catch (error: any) {
+        if (isProviderAuthorizationError(error)) {
+          throw new NotificationConfigError(
+            'UNAUTHORIZED',
+            `Notification config store rejected ${adminAddress}: ${error?.message ?? error}`
+          );
+        }
+        throw new NotificationConfigError(
+          'PERSISTENCE_FAILED',
+          `Failed to persist notification config: ${error?.message ?? error}`
+        );
+      }
+
+      this.notificationConfig = merged;
       return {
         success: true,
-        updatedAt: Math.floor(Date.now() / 1000),
+        updatedAt,
+        persistence: 'persistent',
+        authorization: 'unverified',
+        config: this.getNotificationConfig(),
       };
-    } catch (error: any) {
-      throw new Error(`Failed to update notification config: ${error.message}`);
     }
+
+    this.notificationConfig = merged;
+    return {
+      success: true,
+      updatedAt,
+      persistence: 'local',
+      authorization: 'unverified',
+      config: this.getNotificationConfig(),
+    };
   }
 
   /**
