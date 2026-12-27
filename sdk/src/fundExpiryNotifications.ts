@@ -1,4 +1,5 @@
 import {
+  Account,
   Address,
   Contract,
   Networks,
@@ -7,6 +8,7 @@ import {
   BASE_FEE,
   SorobanRpc,
   scValToNative,
+  nativeToScVal,
 } from 'stellar-sdk';
 
 export interface ExpiryNotification {
@@ -104,6 +106,120 @@ export class InMemoryNotificationStore implements NotificationStore {
 }
 
 // ---------------------------------------------------------------------------
+// Fund expiry data
+// ---------------------------------------------------------------------------
+
+/**
+ * Expiry and balance data for one fund, as `checkExpiringFunds` needs it.
+ * Amounts are integer strings in the fund's smallest unit.
+ */
+export interface FundExpiryRecord {
+  fundId: string;
+  fundName: string;
+  /** Unix seconds. `0` (or any non-positive / non-finite value) means the fund never expires. */
+  expiresAt: number;
+  totalAmount: string;
+  releasedAmount: string;
+  /** `false` for deactivated funds. Defaults to `true` when omitted. */
+  isActive?: boolean;
+  /** Contract lifecycle status (`active`, `triggered`, `released`, `recalled`, `expired`, `archived`). */
+  status?: string;
+  /** Who to notify. Defaults to the client's signing key when omitted. */
+  adminAddress?: string;
+}
+
+/**
+ * Source of fund expiry data for `checkExpiringFunds`.
+ *
+ * `getFund` resolves to `null` when the fund does not exist, and rejects on
+ * any transport or decoding failure. It must never turn an error into `null`.
+ */
+export interface FundExpiryDataProvider {
+  getFund(fundId: string): Promise<FundExpiryRecord | null>;
+}
+
+/** Lifecycle statuses whose remaining balance can still be acted on. */
+const NOTIFIABLE_FUND_STATUSES = new Set(['active', 'triggered']);
+
+const SECONDS_PER_DAY = 24 * 60 * 60;
+
+function toAmountString(value: unknown, field: string, fundId: string): string {
+  if (typeof value === 'bigint') return value.toString();
+  if (typeof value === 'number' && Number.isSafeInteger(value)) return String(value);
+  if (typeof value === 'string' && /^\d+$/.test(value.trim())) return value.trim();
+  throw new Error(`fund ${fundId}: ${field} is not an integer amount`);
+}
+
+function toSeconds(value: unknown, fundId: string): number {
+  if (typeof value === 'bigint') return Number(value);
+  if (typeof value === 'number') return value;
+  if (typeof value === 'string' && /^\d+$/.test(value.trim())) return Number(value.trim());
+  throw new Error(`fund ${fundId}: expires_at is not a timestamp`);
+}
+
+/**
+ * Reads fund expiry data from the aid registry contract's `get_fund` view by
+ * simulating the call (no transaction is submitted).
+ */
+export class ContractFundExpiryDataProvider implements FundExpiryDataProvider {
+  constructor(
+    private readonly contractId: string,
+    private readonly server: any,
+    private readonly networkPassphrase: string,
+    private readonly sourcePublicKey: string
+  ) {}
+
+  async getFund(fundId: string): Promise<FundExpiryRecord | null> {
+    if (typeof this.server?.simulateTransaction !== 'function') {
+      throw new Error('server does not support simulateTransaction; pass a FundExpiryDataProvider');
+    }
+    const contract = new Contract(this.contractId) as any;
+    const transaction = new TransactionBuilder(new Account(this.sourcePublicKey, '0'), {
+      fee: BASE_FEE,
+      networkPassphrase: this.networkPassphrase,
+    })
+      .addOperation(contract.call('get_fund', nativeToScVal(fundId)))
+      .setTimeout(300)
+      .build();
+
+    const response = await this.server.simulateTransaction(transaction);
+    const error = response?.error ?? response?.result?.error;
+    if (error !== undefined && error !== null) {
+      throw new Error(`get_fund(${fundId}) simulation failed: ${String(error)}`);
+    }
+    // `null` is a decoded `Option::None`; only an absent field means "no value".
+    const result = response?.result;
+    const retval =
+      result && typeof result === 'object' && 'retval' in result ? result.retval : response?.returnValue;
+    if (retval === undefined) {
+      throw new Error(`get_fund(${fundId}) simulation returned no value`);
+    }
+    const fund = retval !== null && typeof retval === 'object' && typeof (retval as any)._switch === 'function'
+      ? scValToNative(retval as any)
+      : retval;
+    // `Option::None` decodes to null/undefined: the fund does not exist.
+    if (fund === null || fund === undefined) return null;
+    return ContractFundExpiryDataProvider.toRecord(fundId, fund as Record<string, unknown>);
+  }
+
+  /** Maps the contract's `EmergencyFund` (snake_case) to a `FundExpiryRecord`. */
+  static toRecord(fundId: string, fund: Record<string, unknown>): FundExpiryRecord {
+    if (typeof fund !== 'object') {
+      throw new Error(`fund ${fundId}: unexpected get_fund result`);
+    }
+    return {
+      fundId,
+      fundName: typeof fund.name === 'string' ? fund.name : fundId,
+      expiresAt: toSeconds(fund.expires_at, fundId),
+      totalAmount: toAmountString(fund.total_amount, 'total_amount', fundId),
+      releasedAmount: toAmountString(fund.released_amount, 'released_amount', fundId),
+      isActive: typeof fund.is_active === 'boolean' ? fund.is_active : undefined,
+      status: typeof fund.current_status === 'string' ? fund.current_status : undefined,
+    };
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Client
 // ---------------------------------------------------------------------------
 
@@ -118,6 +234,9 @@ export class InMemoryNotificationStore implements NotificationStore {
  * @param networkPassphrase  Stellar network passphrase.
  * @param notificationStore  Persistence layer for notification logs.
  *                           Defaults to `InMemoryNotificationStore`.
+ * @param fundDataProvider   Source of fund expiry/balance data for
+ *                           `checkExpiringFunds`. Defaults to reading the
+ *                           contract's `get_fund` view via `server.simulateTransaction`.
  */
 export class FundExpiryNotificationsClient {
   private contractId: string;
@@ -126,6 +245,7 @@ export class FundExpiryNotificationsClient {
   private networkPassphrase: string;
   private notificationConfig: ExpiryNotificationConfig;
   private readonly store: NotificationStore;
+  private readonly fundData: FundExpiryDataProvider;
 
   constructor(
     contractId: string,
@@ -136,7 +256,8 @@ export class FundExpiryNotificationsClient {
       enableAutoNotifications: true,
     },
     networkPassphrase: string = Networks.TESTNET,
-    notificationStore: NotificationStore = new InMemoryNotificationStore()
+    notificationStore: NotificationStore = new InMemoryNotificationStore(),
+    fundDataProvider?: FundExpiryDataProvider
   ) {
     this.contractId = contractId;
     this.signingKey = signingKey;
@@ -144,6 +265,9 @@ export class FundExpiryNotificationsClient {
     this.networkPassphrase = networkPassphrase;
     this.notificationConfig = notificationConfig;
     this.store = notificationStore;
+    this.fundData =
+      fundDataProvider ??
+      new ContractFundExpiryDataProvider(contractId, server, networkPassphrase, signingKey.publicKey());
   }
 
   /**
@@ -200,21 +324,107 @@ export class FundExpiryNotificationsClient {
   }
 
   /**
-   * Checks for funds expiring within the notification threshold
-   * Returns list of funds requiring notifications
+   * Returns a notification candidate for each requested fund that expires
+   * within `notificationThresholdDays`.
+   *
+   * Each fund is loaded from the configured `FundExpiryDataProvider` (by
+   * default the contract's `get_fund` view). A fund is included only when all
+   * of these hold:
+   *
+   * - it exists (missing funds are skipped, not an error);
+   * - it has an expiry (`expiresAt > 0`); non-expiring funds are skipped;
+   * - it has not expired yet (`expiresAt > now`); expired funds are skipped,
+   *   since they are past notification and handled by `cleanup_expired_funds`;
+   * - it expires within the threshold (`expiresAt - now <= threshold`,
+   *   inclusive at the boundary);
+   * - it is active and its status is `active` or `triggered`;
+   * - it still has a positive available balance (`total - released`);
+   * - it has not already been handled: no `sent` or `acknowledged` log exists
+   *   in the notification store for it inside the current window
+   *   (`sentAt >= expiresAt - threshold`).
+   *
+   * Duplicate ids are checked once, and results keep the order of `fundIds`.
+   * Provider or store failures reject the whole call: an error is never
+   * reported as "nothing expiring".
    */
   async checkExpiringFunds(fundIds: string[]): Promise<ExpiryNotification[]> {
-    try {
-      const expiringFunds: ExpiryNotification[] = [];
-      const currentTime = Math.floor(Date.now() / 1000); // Current time in seconds
-      const thresholdSeconds = this.notificationConfig.notificationThresholdDays * 24 * 60 * 60;
+    if (!Array.isArray(fundIds)) {
+      throw new Error('Failed to check expiring funds: fundIds must be an array');
+    }
+    const currentTime = Math.floor(Date.now() / 1000);
+    const thresholdSeconds = this.notificationConfig.notificationThresholdDays * SECONDS_PER_DAY;
+    const uniqueIds = [...new Set(fundIds)];
 
-      // This would typically query the contract or a backend service
-      // For now, returning empty array as placeholder
-      return expiringFunds;
+    let records: (FundExpiryRecord | null)[];
+    try {
+      records = await Promise.all(
+        uniqueIds.map(async (fundId) => {
+          try {
+            return await this.fundData.getFund(fundId);
+          } catch (error: any) {
+            throw new Error(`fund ${fundId}: ${error?.message ?? String(error)}`);
+          }
+        })
+      );
     } catch (error: any) {
       throw new Error(`Failed to check expiring funds: ${error.message}`);
     }
+
+    const expiring: ExpiryNotification[] = [];
+    for (const record of records) {
+      if (!record) continue; // missing fund
+      const notification = this.toExpiryNotification(record, currentTime, thresholdSeconds);
+      if (!notification) continue;
+
+      let history: NotificationLog[];
+      try {
+        history = await this.store.getByFund(record.fundId);
+      } catch (error: any) {
+        throw new Error(
+          `Failed to check expiring funds: notification history for fund ${record.fundId}: ${error.message}`
+        );
+      }
+      const windowStart = record.expiresAt - thresholdSeconds;
+      const handled = history.some(
+        (log) => (log.status === 'sent' || log.status === 'acknowledged') && log.sentAt >= windowStart
+      );
+      if (!handled) expiring.push(notification);
+    }
+    return expiring;
+  }
+
+  /** Applies the inclusion rules documented on `checkExpiringFunds`. */
+  private toExpiryNotification(
+    record: FundExpiryRecord,
+    currentTime: number,
+    thresholdSeconds: number
+  ): ExpiryNotification | null {
+    const { expiresAt } = record;
+    if (!Number.isFinite(expiresAt) || expiresAt <= 0) return null; // never expires
+    const secondsLeft = expiresAt - currentTime;
+    if (secondsLeft <= 0) return null; // already expired
+    if (secondsLeft > thresholdSeconds) return null; // outside the window
+    if (record.isActive === false) return null;
+    if (record.status !== undefined && !NOTIFIABLE_FUND_STATUSES.has(record.status)) return null;
+
+    const total = BigInt(record.totalAmount);
+    const released = BigInt(record.releasedAmount);
+    const available = total - released;
+    if (available <= 0n) return null; // nothing left to act on
+
+    return {
+      id: `${record.fundId}_expiry_${expiresAt}`,
+      fundId: record.fundId,
+      fundName: record.fundName,
+      expiresAt,
+      daysUntilExpiry: Math.ceil(secondsLeft / SECONDS_PER_DAY),
+      totalAmount: total.toString(),
+      releasedAmount: released.toString(),
+      availableAmount: available.toString(),
+      adminAddress: record.adminAddress ?? this.signingKey.publicKey(),
+      notificationSentAt: 0,
+      notificationStatus: 'pending',
+    };
   }
 
   /**

@@ -1,5 +1,11 @@
-import { Keypair } from 'stellar-sdk';
-import { FundExpiryNotificationsClient } from './fundExpiryNotifications';
+import { Keypair, Networks } from 'stellar-sdk';
+import {
+  FundExpiryNotificationsClient,
+  InMemoryNotificationStore,
+  NotificationLog,
+  NotificationStore,
+  ExpiryNotification,
+} from './fundExpiryNotifications';
 
 const mockLoadAccount = jest.fn();
 const mockSubmitTransaction = jest.fn();
@@ -331,6 +337,9 @@ describe('FundExpiryNotificationsClient acknowledgement/history ID usage', () =>
       expect.anything(),
       registered.notificationId
     );
+  });
+});
+
 /**
  * Tests for fundExpiryNotifications.ts
  *
@@ -343,14 +352,7 @@ describe('FundExpiryNotificationsClient acknowledgement/history ID usage', () =>
  *       all delivery statuses (sent, failed, bounced) persisted and retrievable
  */
 
-import {
-  FundExpiryNotificationsClient,
-  InMemoryNotificationStore,
-  NotificationLog,
-  NotificationStore,
-  ExpiryNotification,
-} from './fundExpiryNotifications';
-import { Keypair, Networks } from 'stellar-sdk';
+// (imports for these suites are at the top of the file)
 
 // ---------------------------------------------------------------------------
 // Shared fixtures
