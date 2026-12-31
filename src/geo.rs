@@ -1,3 +1,4 @@
+use soroban_sdk::{contracttype, Env, String, Vec, f64};
 use soroban_sdk::{Env, String, f64};
 
 /// Standardized geographic data representation and conversion utilities.
@@ -39,6 +40,7 @@ fn validate_radius_km(radius_km: f64) -> Result<f64, String> {
 }
 
 /// Standardized geographic point using f64 degrees
+#[contracttype]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GeoPoint {
     pub latitude: f64,
