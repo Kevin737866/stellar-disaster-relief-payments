@@ -7,8 +7,11 @@
   "scripts": {
     "build": "tsc",
     "dev": "tsc --watch",
+    "typecheck:examples": "tsc --noEmit -p tsconfig.examples.json",
+    "typecheck:examples:negative": "tsc --noEmit -p tsconfig.examples.invalid.json",
     "test": "jest",
     "test:sdk": "jest --selectProjects sdk",
+    "test:i18n": "jest --selectProjects sdk --runTestsByPath sdk/src/i18n.test.ts",
     "test:ui": "jest --selectProjects ui",
     "test:integration": "jest --selectProjects integration",
     "test:performance": "jest --selectProjects performance",
@@ -52,5 +55,24 @@
   "files": [
     "dist/**/*",
     "README.md"
+  ],
+  "jest": {
+    "preset": "ts-jest",
+    "testEnvironment": "node",
+    "roots": [
+      "<rootDir>/sdk/src"
+    ],
+    "testMatch": [
+      "**/*.test.ts"
+    ],
+    "transform": {
+      "^.+\\\\.tsx?$": [
+        "ts-jest",
+        {
+          "tsconfig": "tsconfig.test.json"
+        }
+      ]
+    }
+  }
   ]
 }

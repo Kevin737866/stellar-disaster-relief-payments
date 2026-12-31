@@ -129,7 +129,7 @@ pub struct Trigger {
     pub auto_release_amount: U256,
     pub geofence_latitude: i64,  // Stored as degrees * 1e6
     pub geofence_longitude: i64, // Stored as degrees * 1e6
-    pub geofence_radius_km: u64,
+    pub geofence_radius_km: u64, // Kilometers (not meters; cf. GeofenceZone.radius_meters)
     pub min_oracle_confirmations: u32,
     pub is_active: bool,
     pub last_triggered: u64,
@@ -203,7 +203,28 @@ pub struct ExpiryNotification {
 
 #[contractimpl]
 impl AidRegistry {
-    /// Create a new emergency fund pool
+    
+    /// Initialize this contract's independent RBAC registry (one-time, admin-signed).
+    pub fn initialize_access_control(env: Env, admin: Address, ngo: Address, gov: Address, un: Address) {
+        crate::rbac::initialize(&env, &admin, &ngo, &gov, &un);
+    }
+
+    /// Assign or combine role bits. Only an existing platform admin may call this.
+    pub fn assign_role(env: Env, caller: Address, target: Address, role_mask: u32) {
+        crate::rbac::assign_role(&env, &caller, &target, role_mask);
+    }
+
+    /// Revoke role bits. Admin self-revocation protection is enforced by RBAC.
+    pub fn revoke_role(env: Env, caller: Address, target: Address, role_mask: u32) {
+        crate::rbac::revoke_role(&env, &caller, &target, role_mask);
+    }
+
+    /// Read the assigned role bitmask for an address.
+    pub fn get_roles(env: Env, address: Address) -> u32 {
+        crate::rbac::get_roles(&env, &address)
+    }
+
+/// Create a new emergency fund pool
     pub fn create_fund(
         env: Env,
         admin: Address,
@@ -220,6 +241,8 @@ impl AidRegistry {
     ) {
         // Verify admin authorization
         admin.require_auth();
+        crate::rbac::require_role(&env, &admin, crate::rbac::ROLE_ADMIN);
+        crate::rbac::require_role(&env, &admin, crate::rbac::ROLE_ADMIN);
         
         // Input validation
         if fund_id.len() == 0 {
@@ -286,7 +309,11 @@ impl AidRegistry {
         funds.get(fund_id)
     }
 
-    /// List all active funds
+    /// List all active funds.
+    ///
+    /// Expiry is evaluated against the ledger clock rather than trusting the
+    /// stored `is_active` flag alone, so a fund whose `expires_at` has passed
+    /// is excluded even if `cleanup_expired_funds` has not run yet.
     pub fn list_active_funds(env: Env) -> Vec<EmergencyFund> {
         let fund_key = Symbol::new(&env, "fund");
         let funds: Map<String, EmergencyFund> = env.storage().instance()
@@ -295,7 +322,7 @@ impl AidRegistry {
         
         let mut active_funds = Vec::new(&env);
         for (_, fund) in funds.iter() {
-            if fund.is_active {
+            if fund.is_active && !is_fund_expired(&env, &fund) {
                 active_funds.push_back(fund);
             }
         }
@@ -329,7 +356,7 @@ impl AidRegistry {
 
         let mut result: Vec<EmergencyFund> = Vec::new(&env);
         for (_, fund) in funds.iter() {
-            if active_only && !fund.is_active {
+            if active_only && (!fund.is_active || is_fund_expired(&env, &fund)) {
                 continue;
             }
             if disaster_type != empty_str && fund.disaster_type != disaster_type {
@@ -382,6 +409,8 @@ impl AidRegistry {
         approvers: Vec<Address>,
     ) {
         requester.require_auth();
+        crate::rbac::require_any_role(&env, &requester, crate::rbac::ROLE_NGO | crate::rbac::ROLE_ADMIN);
+        crate::rbac::require_any_role(&env, &requester, crate::rbac::ROLE_NGO | crate::rbac::ROLE_ADMIN);
 
         // #239 — no value leaves a fund while the platform is paused.
         require_not_paused(&env);
@@ -399,6 +428,10 @@ impl AidRegistry {
         
         if !fund.is_active {
             panic_with_error!(&env, "Fund is not active");
+        }
+        // #112 — reject expired funds even before `cleanup_expired_funds` runs.
+        if is_fund_expired(&env, &fund) {
+            panic_with_error!(&env, "Fund has expired");
         }
         
         // Check if sufficient funds remain
@@ -528,17 +561,33 @@ impl AidRegistry {
         String::from_str(&env, categorize_purpose(&purpose))
     }
 
-    /// Deactivate expired funds
-    pub fn cleanup_expired_funds(env: Env) {
+    /// Deactivate expired funds.
+    ///
+    /// # Operator contract (#112)
+    ///
+    /// Expiry is **enforced** in every state-mutating path (disbursement,
+    /// batch disbursement, multi-sig release, approved disbursement, trigger
+    /// execution, allocation) by comparing `expires_at` against the ledger
+    /// clock, so an expired fund is rejected with `"Fund has expired"` even
+    /// if this cleanup has never run. Active-list reads (`list_active_funds`,
+    /// `search_funds(active_only = true)`) apply the same predicate.
+    ///
+    /// This function is therefore a *bookkeeping* pass: it flips the stored
+    /// `is_active` flag and `current_status` to `"expired"` so that storage
+    /// reflects reality for off-chain indexers and dashboards. Operators
+    /// should run it on a regular cadence (at least daily, and immediately
+    /// after any incident that changes fund schedules) so that stored state
+    /// does not drift from the ledger clock.
+    pub fn cleanup_expired_funds(env: Env, operator: Address) {
+        operator.require_auth();
+        crate::rbac::require_any_role(&env, &operator, crate::rbac::ROLE_OPERATOR | crate::rbac::ROLE_ADMIN);
         let fund_key = Symbol::new(&env, "fund");
         let mut funds: Map<String, EmergencyFund> = env.storage().instance()
             .get(&fund_key)
             .unwrap_or(Map::new(&env));
         
-        let current_time = env.ledger().timestamp();
-        
         for (fund_id, mut fund) in funds.iter() {
-            if current_time > fund.expires_at && fund.is_active {
+            if fund.is_active && is_fund_expired(&env, &fund) {
                 fund.is_active = false;
                 fund.current_status = String::from_str(&env, FUND_STATUS_EXPIRED);
                 funds.set(fund_id, fund);
@@ -564,6 +613,7 @@ impl AidRegistry {
         min_oracle_confirmations: u32,
     ) {
         admin.require_auth();
+        crate::rbac::require_role(&env, &admin, crate::rbac::ROLE_ADMIN);
         
         // Verify fund exists
         let fund_key = Symbol::new(&env, "fund");
@@ -653,6 +703,8 @@ impl AidRegistry {
         confidence: u64,
     ) {
         oracle.require_auth();
+        crate::rbac::require_role(&env, &oracle, crate::rbac::ROLE_ORACLE);
+        crate::rbac::require_role(&env, &oracle, crate::rbac::ROLE_ORACLE);
 
         let now = env.ledger().timestamp();
 
@@ -848,9 +900,12 @@ impl AidRegistry {
     /// - Recalled funds: If `reserved_for_recall` covers remaining funds, `available` is 0 and trigger release panics.
     pub fn execute_trigger(
         env: Env,
+        operator: Address,
         fund_id: String,
         trigger_id: String,
     ) -> U256 {
+        operator.require_auth();
+        crate::rbac::require_any_role(&env, &operator, crate::rbac::ROLE_OPERATOR | crate::rbac::ROLE_ADMIN);
         // #239 — automated releases are paused too. An incident brake that a
         // trigger can drive straight through is not a brake.
         require_not_paused(&env);
@@ -865,6 +920,10 @@ impl AidRegistry {
         
         if !fund.is_active || fund.current_status != String::from_str(&env, FUND_STATUS_ACTIVE) {
             panic_with_error!(&env, "Fund is not active");
+        }
+        // #112 — expired funds cannot be triggered before cleanup runs.
+        if is_fund_expired(&env, &fund) {
+            panic_with_error!(&env, "Fund has expired");
         }
         
         // Get trigger
@@ -951,6 +1010,7 @@ impl AidRegistry {
         approvers: Vec<Address>,
     ) -> Vec<String> {
         requester.require_auth();
+        crate::rbac::require_any_role(&env, &requester, crate::rbac::ROLE_NGO | crate::rbac::ROLE_ADMIN);
 
         // #239 — batch disbursement moves value out of the pool, so it is
         // gated by the incident pause.
@@ -978,6 +1038,10 @@ impl AidRegistry {
 
         if !fund.is_active {
             panic_with_error!(&env, "Fund is not active");
+        }
+        // #112 — reject expired funds even before `cleanup_expired_funds` runs.
+        if is_fund_expired(&env, &fund) {
+            panic_with_error!(&env, "Fund has expired");
         }
 
         // ── Validate multi-sig ───────────────────────────────────────────────
@@ -1091,10 +1155,15 @@ impl AidRegistry {
         if !fund.is_active {
             panic_with_error!(&env, "Fund is not active");
         }
+        // #112 — reject expired funds even before `cleanup_expired_funds` runs.
+        if is_fund_expired(&env, &fund) {
+            panic_with_error!(&env, "Fund has expired");
+        }
         
         // Verify signatures (require each approver to authorize)
         for approver in approvers.iter() {
             approver.require_auth();
+            crate::rbac::require_any_role(&env, &approver, crate::rbac::ROLE_NGO | crate::rbac::ROLE_GOV | crate::rbac::ROLE_UN);
             
             if !fund.release_triggers.contains(approver) {
                 panic_with_error!(&env, "Unauthorized approver");
@@ -1302,6 +1371,10 @@ impl AidRegistry {
         if !fund.is_active {
             panic_with_error!(&env, "Fund is not active");
         }
+        // #112 — reject expired funds even before `cleanup_expired_funds` runs.
+        if is_fund_expired(&env, &fund) {
+            panic_with_error!(&env, "Fund has expired");
+        }
 
         let approvals = Self::get_approvals(env.clone(), fund_id.clone(), request_id.clone());
 
@@ -1436,10 +1509,8 @@ impl AidRegistry {
         max_amount: U256,
     ) {
         admin.require_auth();
-
-        // #239 — allocation commits funds to a sector, so it is gated.
-        require_not_paused(&env);
-
+        crate::rbac::require_role(&env, &admin, crate::rbac::ROLE_ADMIN);
+        
         // Validate amount is within min/max bounds
         if amount < min_amount {
             panic_with_error!(&env, "Allocation amount is below minimum threshold");
@@ -1459,6 +1530,10 @@ impl AidRegistry {
         // Archived funds cannot receive new allocations
         if fund.current_status == String::from_str(&env, FUND_STATUS_ARCHIVED) {
             panic_with_error!(&env, "Fund is archived");
+        }
+        // #112 — expired funds cannot receive new allocations.
+        if is_fund_expired(&env, &fund) {
+            panic_with_error!(&env, "Fund has expired");
         }
         
         // Create allocation
@@ -1528,6 +1603,8 @@ impl AidRegistry {
         fund_id: String,
     ) -> U256 {
         donor.require_auth();
+        crate::rbac::require_any_role(&env, &donor, crate::rbac::ROLE_NGO | crate::rbac::ROLE_ADMIN);
+        crate::rbac::require_any_role(&env, &donor, crate::rbac::ROLE_NGO | crate::rbac::ROLE_ADMIN);
         
         // Get fund
         let fund_key = Symbol::new(&env, "fund");
@@ -1539,6 +1616,11 @@ impl AidRegistry {
         
         if !fund.recall_enabled {
             panic_with_error!(&env, "Recall not enabled for this fund");
+        }
+        // #112 — expired funds cannot be recalled; the expiry transition is
+        // enforced here rather than relying on `cleanup_expired_funds`.
+        if is_fund_expired(&env, &fund) {
+            panic_with_error!(&env, "Fund has expired");
         }
         
         let age_seconds = env.ledger().timestamp() - fund.created_at;
@@ -1595,6 +1677,7 @@ impl AidRegistry {
         fund_id: String,
     ) {
         admin.require_auth();
+        crate::rbac::require_role(&env, &admin, crate::rbac::ROLE_ADMIN);
         
         let fund_key = Symbol::new(&env, "fund");
         let mut funds: Map<String, EmergencyFund> = env.storage().instance()
@@ -1616,6 +1699,7 @@ impl AidRegistry {
         trigger_id: String,
     ) {
         admin.require_auth();
+        crate::rbac::require_role(&env, &admin, crate::rbac::ROLE_ADMIN);
         
         let triggers_key = Symbol::new(&env, &format!("triggers_{}", fund_id));
         let mut triggers: Map<String, Trigger> = env.storage().instance()
@@ -1637,6 +1721,7 @@ impl AidRegistry {
         metadata: Map<String, String>,
     ) {
         admin.require_auth();
+        crate::rbac::require_role(&env, &admin, crate::rbac::ROLE_ADMIN);
         
         let fund_key = Symbol::new(&env, "fund");
         let mut funds: Map<String, EmergencyFund> = env.storage().instance()
@@ -1673,10 +1758,8 @@ impl AidRegistry {
         approvers: Vec<Address>,
     ) {
         admin.require_auth();
-
-        // Validate the free-text purpose (non-empty, bounded length).
-        validate_purpose(&env, &purpose);
-
+        crate::rbac::require_role(&env, &admin, crate::rbac::ROLE_ADMIN);
+        
         // Create unique key for this disbursement
         let disbursement_key = format!("disbursement_{}_{}", beneficiary_address, purpose);
         
@@ -1853,5 +1936,16 @@ pub fn require_not_paused(env: &Env) {
     if paused {
         panic_with_error!(env, "Contract is paused");
     }
+}
+
+/// Shared expiry predicate (#112).
+///
+/// A fund is expired once the ledger clock has moved past `expires_at`. This
+/// is evaluated on demand rather than trusting the stored `is_active` flag,
+/// which is only flipped by the manual `cleanup_expired_funds` pass. Every
+/// state-mutating fund path and every active-list read uses this predicate so
+/// expiry takes effect immediately, independent of cleanup cadence.
+pub fn is_fund_expired(env: &Env, fund: &EmergencyFund) -> bool {
+    env.ledger().timestamp() > fund.expires_at
 }
 

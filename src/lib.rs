@@ -26,7 +26,8 @@ mod merchant_network;
 mod cash_transfer;
 mod supply_chain_tracker;
 mod anti_fraud;
-mod unique_id;
+pub mod geo;
+pub mod unique_id;
 
 #[cfg(test)]
 mod test;
@@ -40,6 +41,7 @@ pub use merchant_network::*;
 pub use cash_transfer::*;
 pub use supply_chain_tracker::*;
 pub use anti_fraud::*;
+pub use geo::*;
 pub use unique_id::*;
 
 #[contract]
@@ -48,7 +50,15 @@ pub struct DisasterReliefPlatform;
 #[contractimpl]
 impl DisasterReliefPlatform {
     /// Initialize the disaster relief platform with admin addresses
+    /// Initialize the platform and seed its admin/NGO/government/UN roles. One-time and admin-signed.
     pub fn initialize(env: Env, admin: Address, ngo_signer: Address, gov_signer: Address, un_signer: Address) {
+        // Init guard: prevent duplicate seeding / re-initialization (#156).
+        let initialized_key = Symbol::new(&env, "initialized");
+        if env.storage().instance().get::<_, bool>(&initialized_key).unwrap_or(false) {
+            panic_with_error!(env, "Platform is already initialized");
+        }
+        // Seed RBAC roles for the platform signers (admin/ngo/gov/un).
+        rbac::initialize(&env, &admin, &ngo_signer, &gov_signer, &un_signer);
         // Store multi-sig signers for emergency fund release
         env.storage().instance().set(&Symbol::new(&env, "admin"), &admin);
         env.storage().instance().set(&Symbol::new(&env, "ngo_sig"), &ngo_signer);
@@ -56,7 +66,7 @@ impl DisasterReliefPlatform {
         env.storage().instance().set(&Symbol::new(&env, "un_sig"), &un_signer);
         
         // Initialize contract state
-        env.storage().instance().set(&Symbol::new(&env, "initialized"), &true);
+        env.storage().instance().set(&initialized_key, &true);
     }
 
     /// Get platform configuration

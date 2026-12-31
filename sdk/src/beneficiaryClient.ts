@@ -1,4 +1,4 @@
-import {
+﻿import {
   SorobanRpc,
   TransactionBuilder,
   Keypair,
@@ -7,6 +7,7 @@ import {
   nativeToScVal,
   scValToNative
 } from 'stellar-sdk';
+import { SHA256 } from 'crypto-js';
 const { Server } = SorobanRpc;
 type Server = SorobanRpc.Server;
 
@@ -74,6 +75,9 @@ export class BeneficiaryClient {
     verificationFactors: VerificationFactor[]
   ): Promise<string> {
     validateAddress(walletAddress, 'walletAddress');
+    if (!Number.isInteger(familySize) || familySize < 0 || familySize > 0xffffffff) {
+      throw new ValidationError('familySize must be a u32 integer (0 to 4294967295)', 'familySize');
+    }
     const registrarKeypair = Keypair.fromSecret(registrarKey);
     const registrarAccount = await withRetry<any>(() => this.server.getAccount(registrarKeypair.publicKey()));
 
@@ -91,7 +95,7 @@ export class BeneficiaryClient {
             nativeToScVal(disasterId),
             nativeToScVal(location),
             new Address(walletAddress).toScVal(),
-            nativeToScVal(familySize),
+            nativeToScVal(familySize, { type: 'u32' }),
             nativeToScVal(specialNeeds),
             nativeToScVal(verificationFactors)
           ]
@@ -152,7 +156,9 @@ export class BeneficiaryClient {
   }
 
   /**
-   * Restore access using recovery code
+   * Restore access using recovery code.
+   * `recoveryCode` must be the hex-encoded SHA-256 hash produced by the same
+   * derivation as the contract (recovery:{beneficiaryId}:{index}).
    */
   async restoreAccess(
     beneficiaryId: string,
@@ -160,12 +166,16 @@ export class BeneficiaryClient {
     newWalletAddress: string
   ): Promise<boolean> {
     validateAddress(newWalletAddress, 'newWalletAddress');
+    const normalized = recoveryCode.trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(normalized)) {
+      throw new ValidationError('recoveryCode must be a 32-byte hex SHA-256 hash', 'recoveryCode');
+    }
     try {
       const result = await this.contract.call(
         "restore_access",
         ...[
           nativeToScVal(beneficiaryId),
-          nativeToScVal(recoveryCode),
+          nativeToScVal(Buffer.from(normalized, 'hex')),
           new Address(newWalletAddress).toScVal()
         ]
       );
@@ -290,14 +300,22 @@ export class BeneficiaryClient {
   }
 
   /**
-   * Update beneficiary location
+   * Update beneficiary location.
+   *
+   * Mirrors the on-chain `update_location` entrypoint: when the contract's
+   * corroboration policy is enabled, pass `corroboratorSecret` (an NGO-held
+   * keypair secret) so the update carries a signed corroborator address.
    */
   async updateLocation(
     beneficiaryKey: string,
     beneficiaryId: string,
-    newLocation: string
+    newLocation: string,
+    corroboratorSecret?: string
   ): Promise<string> {
     const beneficiaryKeypair = Keypair.fromSecret(beneficiaryKey);
+    const corroboratorKeypair = corroboratorSecret
+      ? Keypair.fromSecret(corroboratorSecret)
+      : null;
     const beneficiaryAccount = await withRetry<any>(() => this.server.getAccount(beneficiaryKeypair.publicKey()));
 
     const tx = new TransactionBuilder(beneficiaryAccount, {
@@ -310,7 +328,11 @@ export class BeneficiaryClient {
           ...[
             new Address(beneficiaryKeypair.publicKey()).toScVal(),
             nativeToScVal(beneficiaryId),
-            nativeToScVal(newLocation)
+            nativeToScVal(newLocation),
+            // Option<Address>: Some(corroborator) or void for None.
+            corroboratorKeypair
+              ? new Address(corroboratorKeypair.publicKey()).toScVal()
+              : nativeToScVal(null),
           ]
         )
       )
@@ -318,6 +340,9 @@ export class BeneficiaryClient {
       .build();
 
     tx.sign(beneficiaryKeypair);
+    if (corroboratorKeypair) {
+      tx.sign(corroboratorKeypair);
+    }
     const result = await withRetry<any>(() => this.server.sendTransaction(tx));
     
     if (result.status === 'SUCCESS') {
@@ -331,27 +356,31 @@ export class BeneficiaryClient {
   /**
    * Generate recovery codes for offline access.
    *
-   * **Demo-grade only.** The generated value is a deterministic SHA-256 of the
-   * beneficiary ID, index, and timestamp. It does not match the contract's
-   * recovery-code hash/argument format, and anyone who knows the beneficiary ID
-   * can derive the contract-side value. See `docs/offline-flows.md` (known
-   * gaps) before using this for account recovery.
+   * Deterministic derivation aligned with the contract:
+   * SHA-256("recovery:{beneficiaryId}:{index}") as lowercase hex.
+   * The contract stores this hash and `restoreAccess` expects the same 32-byte hash.
+   *
+   * NOTE: Derivation is deterministic and demo-grade (no secret salt). Anyone
+   * who knows the beneficiary ID can derive these codes. Do not treat as
+   * high-entropy secrets in production.
    */
   generateRecoveryCodes(beneficiaryId: string): string[] {
     const codes: string[] = [];
-    
     for (let i = 0; i < 3; i++) {
-      const code = this.generateRecoveryCode(beneficiaryId, i);
-      codes.push(code);
+      codes.push(this.generateRecoveryCode(beneficiaryId, i));
     }
-    
     return codes;
   }
 
-  private generateRecoveryCode(beneficiaryId: string, index: number): string {
-    const data = `${beneficiaryId}_${index}_${Date.now()}`;
-    // SHA-256 via crypto-js — aligns with Rust sha2::Sha256 used on-chain for
-    // RecoveryCode.code_hash.  Both produce lowercase hex for identical input.
+  /**
+   * Compute a single recovery-code hash using the contract-compatible derivation.
+   */
+  generateRecoveryCode(beneficiaryId: string, index: number): string {
+    if (!Number.isInteger(index) || index < 0 || index > 2) {
+      throw new ValidationError('recovery code index must be 0, 1, or 2', 'index');
+    }
+    const data = `recovery:${beneficiaryId}:${index}`;
+    // SHA-256 hex, matching contract-side sha256("recovery:{beneficiary_id}:{index}").
     return SHA256(data).toString();
   }
 
@@ -402,7 +431,7 @@ export class BeneficiaryClient {
   /**
    * Generate QR code for beneficiary identification.
    *
-   * @privacy WARNING — The returned JSON payload contains `name`, `disasterId`,
+   * @privacy WARNING ΓÇö The returned JSON payload contains `name`, `disasterId`,
    * `trustScore`, and verification factor metadata in plaintext.  Anyone who
    * scans this QR code can read these fields.
    *
@@ -430,12 +459,12 @@ export class BeneficiaryClient {
       disasterId: profile.disasterId,
       trustScore: profile.trustScore,
       timestamp: Date.now(),
-      // NOTE: No `expiresAt` field — this QR does not expire.  Add one for
+      // NOTE: No `expiresAt` field ΓÇö this QR does not expire.  Add one for
       // production deployments where stale QR reuse is a concern.
       verificationFactors: profile.verificationFactors.map(f => ({
         type: f.factorType,
         weight: f.weight
-        // Raw factor values are intentionally omitted — never include them here.
+        // Raw factor values are intentionally omitted ΓÇö never include them here.
       }))
     };
 
@@ -639,7 +668,7 @@ export class BeneficiaryClient {
   }
 
   private generateSessionId(phoneNumber: string): string {
-    // SHA-256 via crypto-js — truncated to 16 hex chars for session ID length.
+    // SHA-256 via crypto-js ΓÇö truncated to 16 hex chars for session ID length.
     // Not sent to the contract; for local session tracking only.
     return SHA256(`${phoneNumber}_${Date.now()}`).toString().substring(0, 16);
   }
@@ -748,14 +777,14 @@ export class BeneficiaryClient {
     }
   }
 
-  // ─── Search / Filter ────────────────────────────────────────────────────────
+  // ΓöÇΓöÇΓöÇ Search / Filter ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
 
   /**
    * Search and filter beneficiaries with cursor-based pagination.
    *
    * Validates all inputs before forwarding to the contract:
-   * - `limit` must be 1–100 (default 20)
-   * - `minTrustScore` must be 0–100
+   * - `limit` must be 1ΓÇô100 (default 20)
+   * - `minTrustScore` must be 0ΓÇô100
    * - `search` and `locationFilter` are trimmed of extraneous whitespace.
    *
    * Note on sanitization boundaries: HTML entity escaping and sanitization
@@ -834,7 +863,7 @@ export class BeneficiaryClient {
    *
    * Validates all inputs:
    * - `search` and `disasterType` are trimmed
-   * - `createdAfter` / `createdBefore` must be non-negative; after ≤ before when both set
+   * - `createdAfter` / `createdBefore` must be non-negative; after Γëñ before when both set
    *
    * Sanitization boundary: Presentation-layer escaping applies when displaying
    * search text in web interfaces. Unmodified string parameters are preserved for
